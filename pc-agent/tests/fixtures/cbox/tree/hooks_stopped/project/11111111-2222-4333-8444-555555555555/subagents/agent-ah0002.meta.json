@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "cut off",
+ "toolUseId": "toolu_h2",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

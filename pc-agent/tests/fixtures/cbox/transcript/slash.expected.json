@@ -1,0 +1,46 @@
+{
+ "title": "Custom fixture title",
+ "events": [
+  "title",
+  "user",
+  "assistant",
+  "assistant",
+  "turn_end"
+ ],
+ "messages": [
+  {
+   "id": "b35cfe6e-90a0-5127-9bef-9575afce1bda",
+   "chatId": "chat-1",
+   "seq": 1,
+   "role": "user",
+   "text": "User prompt 1.",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1795069800.724,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "60c6f75a-d872-5336-85d6-ca6a554e183d",
+   "chatId": "chat-1",
+   "seq": 2,
+   "role": "assistant",
+   "text": "Assistant reply 1, first paragraph.\n\nSecond paragraph.",
+   "status": "done",
+   "activity": [
+    "⌘ /model",
+    "⌘ /effort",
+    "⌘ /model"
+   ],
+   "attachments": [],
+   "created": 1795069800.831,
+   "model": "claude-haiku-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  }
+ ]
+}

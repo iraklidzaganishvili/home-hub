@@ -1,0 +1,13 @@
+{
+ "agentType": "general-purpose",
+ "isBuiltIn": true,
+ "description": "parent slow",
+ "toolUseId": "toolu_01F37UAgRg9Lw9GdDGckRTDq",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "requestNonInteractive": true,
+ "model": "haiku",
+ "effort": "low",
+ "pickedEffortModel": "claude-haiku-5-5",
+ "finished": true
+}

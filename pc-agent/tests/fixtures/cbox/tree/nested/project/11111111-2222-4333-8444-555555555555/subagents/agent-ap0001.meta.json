@@ -1,0 +1,9 @@
+{
+ "agentType": "coder",
+ "description": "parent",
+ "toolUseId": "toolu_p",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

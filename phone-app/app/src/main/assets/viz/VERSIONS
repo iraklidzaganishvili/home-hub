@@ -1,0 +1,13 @@
+# Bundled, offline visual libraries for the Claude box (hubviz://lib/...).
+# Source: official npm tarballs (registry.npmjs.org), tarball verified against dist.integrity (sha512)
+# before extraction; only the minified UMD build is kept. Fetched 2026-11-20.
+# file                 package@version   sha256 (of the file below)
+chart.umd.min.js       chart.js@4.6.1    87364cc2b2a76a6684929e7d6b80b18a897794db38400caff1fcf1791c6925d2
+d3.min.js              d3@7.9.2          912111098ea99503a6f4967361d2bbdc9dbf58cf9c678c8e27e5b02d1a07f0c1
+mermaid.min.js         mermaid@11.17.2   581ed7d74bd9048d0e3a91363927d72ef22942d7722546b27f7cc29e35390eb8
+# tarball integrity:
+# chart.js-4.6.1.tgz   sha512-hJyniucsFmq//EvXYvJ6c6mahPoI3kaxdjVH8awTaJ/fDNWeSqqqArixMJWkWNN6fcYvPU3HneSANFNYtRi61g==
+# d3-7.9.2.tgz         sha512-ZKb/mONPVKzaO5UlcWcwN8bS4ezvQaYu+bsou+XgNABdGC800kwH651ADTbbTxMPHW13UlvbQafdmJQDk1w7Mg==
+# mermaid-11.17.2.tgz  sha512-V6K3C8EBdEsPFZXSKMJe6ppQOENxuHARr9GvHX4hh47lAbhMRD9qf4oEK7LoaRQxULMa80/qt5gHO73aCleBBg==
+# Total ~4.06 MB; mermaid alone is 3.57 MB (no smaller official UMD build exists in 11.x).
+# Licenses: LICENSE-chartjs.md, LICENSE-d3.txt, LICENSE-mermaid.txt (all MIT/ISC).

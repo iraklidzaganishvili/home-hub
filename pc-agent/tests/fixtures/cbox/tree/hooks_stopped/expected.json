@@ -1,0 +1,47 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291231.0,
+  "id": "ah0001",
+  "label": "hooked",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "done",
+  "tokens": 1062,
+  "turn": "00000000-0000-4000-8000-000000000076",
+  "type": "agent"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291244.0,
+  "id": "ah0002",
+  "label": "cut off",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291202.0,
+  "state": "stopped",
+  "tokens": 1062,
+  "turn": "00000000-0000-4000-8000-000000000076",
+  "type": "agent"
+ },
+ {
+  "ai": "codex",
+  "badge": null,
+  "effort": "high",
+  "ended": null,
+  "id": "c0de0005",
+  "label": "was running",
+  "model": "gpt-6.2-sol",
+  "parent": null,
+  "started": 1795291203.0,
+  "state": "stopped",
+  "tokens": null,
+  "turn": null,
+  "type": "codex"
+ }
+]

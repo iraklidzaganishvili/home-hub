@@ -1,0 +1,16 @@
+ ▐▛███▛█   Claude Code v2.1.330
+▝▜██████▀  Haiku 5.5 · Claude Max
+ ▝▝   ▝▝   ~\AppData\Local\Temp\.tmplkzThy\w0
+> enc one
+● I'm not sure what "enc one" means. Could you say more? For example:
+  - Encode something (base64, URL, or a cipher)? If so, what's the text or file?
+  - Encrypt or decrypt a file?
+  - Something about the enc encoder in one of your projects?
+✻ Cogitated for 3s · done 9:59 PM
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> enc two
+  line two
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Haiku 5.5 | [███░░░░░░░░░░░░] 161K left | cache [██████] 59m | 0% ~ 21% →1d20h | ses 0.0% · pc 50.7% · lap 33.7% …  
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+                                                                                             ctrl+g to edit in Notepad  

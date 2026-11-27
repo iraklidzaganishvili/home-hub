@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "slow job",
+ "toolUseId": "toolu_bg1",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

@@ -1,0 +1,21 @@
+{"parentUuid":null,"isSidechain":false,"type":"user","uuid":"b60ca775-3cba-48be-a762-693616680a72","timestamp":"2026-11-09T13:32:18.724Z","sessionId":"11111111-2222-4333-8444-555555555555","cwd":"C:\\Users\\User\\proj","version":"2.1.319","message":{"role":"user","content":"User prompt 1."}}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"type":"last-prompt","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"parentUuid":"2708b8fd-2fbd-479c-9bc3-f5795296755e","isSidechain":false,"type":"assistant","uuid":"ce04cdce-7503-4566-8dde-9e955d854b75","timestamp":"2026-11-09T13:32:22.831Z","sessionId":"11111111-2222-4333-8444-555555555555","cwd":"C:\\Users\\User\\proj","version":"2.1.319","message":{"id":"msg_011CgsSNbhbKX3VDv5ZMB5kD","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"thinking","thinking":"","signature":""}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":22434,"cache_read_input_tokens":8693,"output_tokens":1066}}}
+{"parentUuid":"ce04cdce-7503-4566-8dde-9e955d854b75","isSidechain":false,"type":"assistant","uuid":"2b4664d5-8821-49be-93e1-1596f25f8b64","timestamp":"2026-11-09T13:32:23.875Z","sessionId":"11111111-2222-4333-8444-555555555555","cwd":"C:\\Users\\User\\proj","version":"2.1.319","message":{"id":"msg_011CgsSNbhbKX3VDv5ZMB5kD","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"Assistant reply 1, first paragraph.\n\nSecond paragraph."}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":22434,"cache_read_input_tokens":8693,"output_tokens":1066}}}
+{"type":"attachment","sessionId":"11111111-2222-4333-8444-555555555555"}
+{"parentUuid":"8ae2ff83-1ad2-4534-9506-a64516b47c8c","isSidechain":false,"type":"system","subtype":"stop_hook_summary","uuid":"8d788750-b230-451d-89ff-34402db92730","timestamp":"2026-11-09T13:32:23.922Z","sessionId":"11111111-2222-4333-8444-555555555555","cwd":"C:\\Users\\User\\proj","version":"2.1.319"}
+{"type":"last-prompt","sessionId":"11111111-2222-4333-8444-555555555555"}

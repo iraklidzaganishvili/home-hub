@@ -1,0 +1,5 @@
+{"type": "user", "message": {"role": "user", "content": "scrubbed prompt 0"}, "sessionId": "b1b26dd4-be6f-48bc-81e0-74a4d5624102", "timestamp": "2026-11-23T03:00:00.000Z"}
+{"type": "ai-title", "aiTitle": "Sam outfit recommendations", "sessionId": "b1b26dd4-be6f-48bc-81e0-74a4d5624102"}
+{"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "scrubbed"}]}, "sessionId": "b1b26dd4-be6f-48bc-81e0-74a4d5624102"}
+{"type": "last-prompt", "lastPrompt": "what should guest wear tomorrow", "leafUuid": "00000000-0000-4000-8000-00000000000a", "sessionId": "b1b26dd4-be6f-48bc-81e0-74a4d5624102"}
+{"type": "system", "subtype": "turn_duration", "sessionId": "b1b26dd4-be6f-48bc-81e0-74a4d5624102"}

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Fake `wezterm` for tests/cbox_computer_send.rs (never the real one). Logs the socket, WEZTERM_PANE
+# and argv of every call to calls.log next to itself, and send-text's stdin to stdin.<n>. Flag
+# files next to it change the behaviour: `fail` = exit 1 with a connect error, `hang` = sleep,
+# `orphan` = leave a background grandchild holding stdout/stderr open for 3 s (then go on as usual).
+# get-text with `--escapes` prints styled lines (dim, inverse).
+d=$(dirname "$0")
+n=$(cat "$d/count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$d/count"
+{
+  echo "CALL $n"
+  echo "SOCK=$WEZTERM_UNIX_SOCKET"
+  echo "PANE=${WEZTERM_PANE-unset}"
+  for a in "$@"; do echo "ARG=$a"; done
+} >> "$d/calls.log"
+if [ -e "$d/orphan" ]; then sleep 3 & fi
+if [ -e "$d/hang" ]; then exec sleep 10; fi
+if [ -e "$d/fail" ]; then echo "failed to connect to Socket" >&2; exit 1; fi
+case "$3" in
+  send-text) cat > "$d/stdin.$n" ;;
+  list) printf '[{"pane_id":116,"tab_id":116,"window_id":27,"title":"\342\234\263 Home Hub fixes"}]' ;;
+  get-text)
+    for a in "$@"; do
+      if [ "$a" = "--escapes" ]; then printf 'one\n\033[2mdim\033[0m plain\n\033[7minv\033[27m x\n\033[0m  \n\n'; exit 0; fi
+    done
+    printf 'one\ntwo  \n\n\n' ;;
+  *) echo "shim: unexpected verb $3" >&2; exit 2 ;;
+esac

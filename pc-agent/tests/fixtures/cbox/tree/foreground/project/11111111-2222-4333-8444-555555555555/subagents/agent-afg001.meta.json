@@ -1,0 +1,9 @@
+{
+ "agentType": "researcher",
+ "description": "list the docs",
+ "toolUseId": "toolu_fg",
+ "spawnDepth": 1,
+ "requestShape": "foreground",
+ "model": "sonnet",
+ "effort": "medium"
+}

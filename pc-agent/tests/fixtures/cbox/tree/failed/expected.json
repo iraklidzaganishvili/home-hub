@@ -1,0 +1,32 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291209.0,
+  "id": "af0001",
+  "label": "breaks",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "failed",
+  "tokens": 1062,
+  "turn": "00000000-0000-4000-8000-000000000038",
+  "type": "agent"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291250.0,
+  "id": "af0002",
+  "label": "breaks later",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291210.0,
+  "state": "failed",
+  "tokens": 1072,
+  "turn": "00000000-0000-4000-8000-000000000038",
+  "type": "agent"
+ }
+]

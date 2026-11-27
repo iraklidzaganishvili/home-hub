@@ -1,0 +1,17 @@
+{
+ "id": "c0ffee01",
+ "backend": "codex",
+ "label": "backend slice",
+ "cwd": "C:\\Users\\user\\proj",
+ "session": "11111111-2222-4333-8444-555555555555:11111111-2222-4333-8444-555555555555",
+ "model": "gpt-6.2-sol",
+ "effort": "high",
+ "started": 1795291220000,
+ "ended": null,
+ "state": "running",
+ "tokens": {
+  "used": 48000,
+  "context": 200000
+ },
+ "parent": "am0001"
+}

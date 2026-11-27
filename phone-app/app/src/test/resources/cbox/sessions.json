@@ -1,0 +1,15 @@
+{"sessions":[
+ {"id":"11111111-aaaa-4aaa-8aaa-000000000001","handed_off":false,"sid":"11111111-aaaa-4aaa-8aaa-000000000001","sids":[],
+  "title":"fix grades","cwd":"/home/user/web-app","model":"opus","effort":"medium","created":1763760000.5,"last_active":1763760100,
+  "state":"working","window":true,"agents_running":2,"activity":"✻ Cogitating… (12s · ↓ 3.4k tokens)","prompt":null,
+  "transcript":"/home/user/.claude/projects/-home-user-web-app/11111111-aaaa-4aaa-8aaa-000000000001.jsonl"},
+ {"id":"22222222-bbbb-4bbb-8bbb-000000000002","handed_off":false,"sid":"33333333-cccc-4ccc-8ccc-000000000003",
+  "sids":["22222222-bbbb-4bbb-8bbb-000000000002"],"title":"","cwd":"/home/user","model":"sonnet","effort":"low",
+  "created":1763750000,"last_active":1763750500,"state":"waiting","window":false,"agents_running":0,"activity":null,
+  "prompt":{"kind":"permission","title":"Apply the fix?","lines":["Edit GradesView.swift","❯ 1. Yes","  2. Yes, don't ask","  3. No"],
+   "options":[{"key":"1","label":"Yes"},{"key":"2","label":"Yes, don't ask"},{"key":"3","label":"No"}]},
+  "transcript":"/x.jsonl"},
+ {"id":"44444444-dddd-4ddd-8ddd-000000000004","state":"some_future_state","created":1763740000,"future_field":{"a":1}},
+ {"title":"no id, skipped"}
+],
+"cwds":["/home/user","/home/user/web-app","/home/user/home-hub"],"limits":{"live":6},"now":1763760200.25}

@@ -1,0 +1,54 @@
+{
+ "title": "User prompt 1.",
+ "events": [
+  "user",
+  "assistant",
+  "assistant",
+  "turn_end",
+  "site"
+ ],
+ "messages": [
+  {
+   "id": "020cd6c8-aaa6-5623-85b4-a1d0ef48b89a",
+   "chatId": "chat-1",
+   "seq": 1,
+   "role": "user",
+   "text": "User prompt 1.",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1794231138.724,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "7ee65645-a2a5-5b36-9da7-bd25e922fd22",
+   "chatId": "chat-1",
+   "seq": 2,
+   "role": "assistant",
+   "text": "Here is the report.\n\n```\n[[send:C:\\Users\\User\\proj\\in_fence.txt]]\n```\nDone.",
+   "status": "done",
+   "activity": [
+    "⛔ not sending id_ed25519",
+    "⛔ not sending .env.local",
+    "⛔ not sending file.txt"
+   ],
+   "attachments": [
+    {
+     "id": "f1",
+     "name": "report.pdf",
+     "mime": "application/pdf",
+     "size": 8,
+     "kind": "file"
+    }
+   ],
+   "created": 1794231142.831,
+   "model": "claude-haiku-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  }
+ ]
+}

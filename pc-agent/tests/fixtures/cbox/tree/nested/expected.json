@@ -1,0 +1,62 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": null,
+  "id": "ap0001",
+  "label": "parent",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "running",
+  "tokens": 1152,
+  "turn": "00000000-0000-4000-8000-000000000020",
+  "type": "coder"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291220.5,
+  "id": "ac0001",
+  "label": "child",
+  "model": "haiku",
+  "parent": "ap0001",
+  "started": 1795291205.0,
+  "state": "done",
+  "tokens": 1952,
+  "turn": "00000000-0000-4000-8000-000000000020",
+  "type": "explore"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": null,
+  "id": "ac0002",
+  "label": "child two",
+  "model": "sonnet",
+  "parent": "ap0001",
+  "started": 1795291206.0,
+  "state": "running",
+  "tokens": 1852,
+  "turn": "00000000-0000-4000-8000-000000000020",
+  "type": "agent"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291230.0,
+  "id": "ak0001",
+  "label": "to be killed",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291211.0,
+  "state": "stopped",
+  "tokens": 1152,
+  "turn": "00000000-0000-4000-8000-000000000024",
+  "type": "agent"
+ }
+]

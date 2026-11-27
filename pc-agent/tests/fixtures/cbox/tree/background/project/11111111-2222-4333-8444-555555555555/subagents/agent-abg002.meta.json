@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "still going",
+ "toolUseId": "toolu_bg2",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "haiku",
+ "effort": "medium"
+}

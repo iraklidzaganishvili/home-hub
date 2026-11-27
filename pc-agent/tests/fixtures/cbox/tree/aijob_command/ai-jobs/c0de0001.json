@@ -1,0 +1,14 @@
+{
+ "id": "c0de0001",
+ "backend": "codex",
+ "label": "fix the bot",
+ "cwd": "C:\\Users\\user\\proj",
+ "session": "11111111-2222-4333-8444-555555555555:11111111-2222-4333-8444-555555555555",
+ "model": "gpt-6.2-sol",
+ "effort": "high",
+ "started": 1795291207000,
+ "ended": 1795291300000,
+ "state": "done",
+ "tokens": null,
+ "parent": null
+}

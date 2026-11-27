@@ -1,6 +1,6 @@
 # home-hub
 
-A Discord bot that gives each Discord channel or thread its own Claude Code session, built on the Claude Agent SDK and running on Bun. I built it so I could work with Claude from my phone: start a thread, give it a task, come back later and continue the same session. The same process also runs one-shot agents behind an HTTP hooks endpoint, such as an email classifier.
+My setup for working with Claude from anywhere: a Discord bot (this folder) and a phone app with a PC agent (`phone-app/`, `pc-agent/`, see the end). The bot gives each Discord channel or thread its own Claude Code session, built on the Claude Agent SDK and running on Bun. I built it so I could work with Claude from my phone: start a thread, give it a task, come back later and continue the same session. The same process also runs one-shot agents behind an HTTP hooks endpoint, such as an email classifier.
 
 ## How a turn runs
 
@@ -70,4 +70,9 @@ bun run hub.ts
 
 ## Phone app
 
-(placeholder)
+Later I added a phone app so I don't need Discord for the main things. It has two parts:
+
+- `phone-app/`: an Android app (Kotlin, Jetpack Compose) with a Claude tab for chatting with Claude Code sessions running on my PC or laptop (start a session, watch the transcript stream in, answer permission prompts as buttons, use "/" commands, attach files), plus remote screen control, file transfer and machine status.
+- `pc-agent/`: a Rust service on the Windows PC that the app talks to over Tailscale with a bearer token. It hosts the Claude Code sessions in a WezTerm mux, delivers phone messages through a `SessionStart` hook and each session's inbox instead of typing into the terminal, keeps a warm spare session ready, and streams transcripts to the phone over SSE.
+
+Each folder has its own README with the modules and build steps.

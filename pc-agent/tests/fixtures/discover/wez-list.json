@@ -1,0 +1,80 @@
+[
+ {
+  "window_id": 0,
+  "tab_id": 1,
+  "pane_id": 1,
+  "workspace": "default",
+  "size": {
+   "rows": 49,
+   "cols": 211,
+   "pixel_width": 1688,
+   "pixel_height": 980,
+   "dpi": 96
+  },
+  "title": "✳ Sam outfit recommendations",
+  "cwd": "file:///C:/Users/User/Desktop",
+  "cursor_x": 2,
+  "cursor_y": 44,
+  "cursor_shape": "Default",
+  "cursor_visibility": "Visible",
+  "left_col": 0,
+  "top_row": 0,
+  "tab_title": "",
+  "window_title": "✳ Sam outfit recommendations",
+  "is_active": true,
+  "is_zoomed": false,
+  "tty_name": null
+ },
+ {
+  "window_id": 0,
+  "tab_id": 2,
+  "pane_id": 2,
+  "workspace": "default",
+  "size": {
+   "rows": 49,
+   "cols": 211,
+   "pixel_width": 1688,
+   "pixel_height": 980,
+   "dpi": 96
+  },
+  "title": "✳ PHASE3-PACKAGE.md sync with v2",
+  "cwd": "file:///C:/Users/User/Desktop",
+  "cursor_x": 2,
+  "cursor_y": 44,
+  "cursor_shape": "Default",
+  "cursor_visibility": "Visible",
+  "left_col": 0,
+  "top_row": 0,
+  "tab_title": "",
+  "window_title": "✳ PHASE3-PACKAGE.md sync with v2",
+  "is_active": true,
+  "is_zoomed": false,
+  "tty_name": null
+ },
+ {
+  "window_id": 0,
+  "tab_id": 7,
+  "pane_id": 8,
+  "workspace": "default",
+  "size": {
+   "rows": 49,
+   "cols": 211,
+   "pixel_width": 1688,
+   "pixel_height": 980,
+   "dpi": 96
+  },
+  "title": "✳ Home Hub manual finish queue",
+  "cwd": "file:///C:/Users/User/Desktop",
+  "cursor_x": 2,
+  "cursor_y": 44,
+  "cursor_shape": "Default",
+  "cursor_visibility": "Visible",
+  "left_col": 0,
+  "top_row": 0,
+  "tab_title": "",
+  "window_title": "✳ Home Hub manual finish queue",
+  "is_active": true,
+  "is_zoomed": false,
+  "tty_name": null
+ }
+]

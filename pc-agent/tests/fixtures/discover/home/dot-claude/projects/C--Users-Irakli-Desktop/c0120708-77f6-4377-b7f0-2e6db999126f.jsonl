@@ -1,0 +1,5 @@
+{"type": "user", "message": {"role": "user", "content": "scrubbed prompt 0"}, "sessionId": "c0120708-77f6-4377-b7f0-2e6db999126f", "timestamp": "2026-11-23T03:00:00.000Z"}
+{"type": "ai-title", "aiTitle": "PHASE3-PACKAGE.md sync with v2", "sessionId": "c0120708-77f6-4377-b7f0-2e6db999126f"}
+{"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "scrubbed"}]}, "sessionId": "c0120708-77f6-4377-b7f0-2e6db999126f"}
+{"type": "last-prompt", "lastPrompt": "sync the phase 3 package with v2", "leafUuid": "00000000-0000-4000-8000-00000000000a", "sessionId": "c0120708-77f6-4377-b7f0-2e6db999126f"}
+{"type": "system", "subtype": "turn_duration", "sessionId": "c0120708-77f6-4377-b7f0-2e6db999126f"}

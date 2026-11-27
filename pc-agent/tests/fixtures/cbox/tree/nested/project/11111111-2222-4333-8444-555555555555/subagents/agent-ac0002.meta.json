@@ -1,0 +1,10 @@
+{
+ "agentType": "general-purpose",
+ "description": "child two",
+ "toolUseId": "toolu_c2",
+ "spawnDepth": 2,
+ "requestShape": "foreground",
+ "model": "sonnet",
+ "effort": "medium",
+ "parentAgentId": "ap0001"
+}

@@ -1,0 +1,96 @@
+{
+ "title": "Fixture chat title",
+ "events": [
+  "user",
+  "title",
+  "assistant",
+  "assistant",
+  "assistant",
+  "title",
+  "assistant",
+  "assistant",
+  "assistant",
+  "title",
+  "assistant",
+  "assistant",
+  "assistant",
+  "assistant",
+  "turn_end",
+  "title",
+  "user",
+  "assistant",
+  "assistant",
+  "interrupted",
+  "continued_in"
+ ],
+ "messages": [
+  {
+   "id": "7fd87eb8-a277-4fd3-8353-5e6613ee1b48",
+   "chatId": "chat-1",
+   "seq": 1,
+   "role": "user",
+   "text": "User prompt 1.",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1795296930.613,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "4dc8de66-712c-4b5b-b518-6ae50a9a70f1",
+   "chatId": "chat-1",
+   "seq": 2,
+   "role": "assistant",
+   "text": "Assistant reply 1, first paragraph.\n\nSecond paragraph.",
+   "status": "done",
+   "activity": [
+    "📚 reading doc projects/example.md",
+    "📚 searching docs example topic",
+    "📚 reading doc projects/example.md",
+    "📚 library projects/example.md",
+    "📚 writing doc projects/example.md"
+   ],
+   "attachments": [],
+   "created": 1795296934.932,
+   "model": "claude-opus-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "9a845279-ff61-46ec-b262-be8084797299",
+   "chatId": "chat-1",
+   "seq": 3,
+   "role": "user",
+   "text": "User prompt 2.",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1795297034.671,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "8ba776eb-fa9a-489a-829b-da286b6e443d",
+   "chatId": "chat-1",
+   "seq": 4,
+   "role": "assistant",
+   "text": "",
+   "status": "stopped",
+   "activity": [
+    "💻 List project files"
+   ],
+   "attachments": [],
+   "created": 1795297039.059,
+   "model": "claude-opus-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  }
+ ]
+}

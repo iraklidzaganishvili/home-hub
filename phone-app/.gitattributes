@@ -1,0 +1,2 @@
+# SSE test fixtures are byte-exact (CBoxStoreTest splits them at every offset): LF on every checkout.
+*.sse text eol=lf

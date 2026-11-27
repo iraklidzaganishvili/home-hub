@@ -1,0 +1,17 @@
+{"session":{"id":"11111111-aaaa-4aaa-8aaa-000000000001","sid":"11111111-aaaa-4aaa-8aaa-000000000001","title":"fix grades",
+  "cwd":"/home/user/web-app","model":"opus","effort":"medium","created":1763760000,"last_active":1763760100,"state":"working",
+  "window":true,"agents_running":1},
+ "messages":[
+  {"id":"m-asst-1","chatId":"11111111-aaaa-4aaa-8aaa-000000000001","seq":2,"role":"assistant","text":"Looking at GradesView…",
+   "status":"streaming","activity":["📖 reading GradesView.swift"],"attachments":[],"created":1763760010,"model":"claude-opus-4-7",
+   "error":null,"agents":[],"sites":[]},
+  {"id":"m-user-1","chatId":"11111111-aaaa-4aaa-8aaa-000000000001","seq":1,"role":"user","text":"fix the grades freeze",
+   "status":"done","activity":[],"attachments":[],"created":1763760005,"model":null,"error":null,"agents":[],"sites":[]}
+ ],
+ "tree":[
+  {"id":"a1","parent":null,"ai":"claude","type":"coder","label":"grades fix","model":"opus","effort":"medium","state":"running",
+   "started":1763760020,"ended":null,"tokens":48200,"turn":"m-asst-1"},
+  {"id":"job-7","parent":"a1","ai":"codex","type":"codex","label":"review","model":"sol","effort":"high","state":"done",
+   "started":1763760030,"ended":1763760052,"tokens":null,"turn":null,"badge":"DONE"}
+ ],
+ "cursor":1234,"now":1763760100}

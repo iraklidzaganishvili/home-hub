@@ -1,0 +1,14 @@
+{
+ "id": "c0de0002",
+ "backend": "codex",
+ "label": "late",
+ "cwd": "C:\\Users\\user\\proj",
+ "session": "11111111-2222-4333-8444-555555555555:11111111-2222-4333-8444-555555555555",
+ "model": "gpt-6.2-sol",
+ "effort": "high",
+ "started": 1795291225000,
+ "ended": null,
+ "state": "running",
+ "tokens": null,
+ "parent": null
+}

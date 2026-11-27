@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "breaks later",
+ "toolUseId": "toolu_f2",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

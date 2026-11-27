@@ -1,0 +1,23 @@
+[Unit]
+Description=Home Hub laptop agent (pc-agent --cbox-only: phone Claude box chats on laptop, 100.64.0.10:8793)
+After=network-online.target
+Wants=network-online.target
+# A bad start (no .token, bad cbox.json) retries 5 times in 5 min, then stays failed: no hot loop.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# Binds the tailnet address only; waits for it itself if Tailscale is not up yet.
+# %h always exists; the agent creates ~/hub-sessions (where chats start) itself.
+WorkingDirectory=%h
+Environment=TERM=xterm-256color
+Environment=COLORTERM=truecolor
+# A login shell loads ~/.profile (nvm), so PATH has whatever node/claude nvm currently selects:
+# no pinned node version here. The agent takes the first `claude` on PATH (HOME_HUB_CLAUDE_EXE or
+# cbox.json claude_exe would override it).
+ExecStart=/bin/bash -lc 'exec %h/home-hub/laptop-agent/pc-agent serve --cbox-only --bind 100.64.0.10:8793 --dir %h/home-hub/laptop-agent'
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

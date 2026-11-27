@@ -1,0 +1,703 @@
+{
+ "none_after_answer": {
+  "normal": null,
+  "forced": {
+   "kind": "unknown",
+   "title": "",
+   "lines": [
+    " ▐▛███▛█   Claude Code v2.1.330",
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   ~/scratch/trustdir",
+    "╭────────────────────────────────────────────────────────────────────────────────────────────────╮",
+    "│ Use the AskUserQuestion tool to ask me which color I prefer: red, green or blue. Nothing else. │",
+    "╰────────────────────────────────────────────────────────────────────────────────────────────────╯",
+    "┃",
+    "●─ Other 1  ▸",
+    "● Answered Claude's questions:",
+    "  ⎿  · Which color do you prefer? → Green",
+    "You prefer green.",
+    "◆ Seen in 5s  ·  2 tools",
+    "❯",
+    "  trustdir | [█░░░░░░░░░░░░░░] 961K left | Haiku 5.5 | ses 0.0%",
+    "  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀cache 60m · arch 23.6%",
+    "  ⏸ manual mode on"
+   ],
+   "options": []
+  }
+ },
+ "none_after_turn": {
+  "normal": null,
+  "forced": {
+   "kind": "unknown",
+   "title": "",
+   "lines": [
+    "  25",
+    "  26",
+    "  27",
+    "  27",
+    "  28",
+    "  29",
+    "  30",
+    "  31",
+    "  32",
+    "  33",
+    "  34",
+    "  35",
+    "  36",
+    "  37",
+    "  38",
+    "  39",
+    "  40",
+    "✻ Baked for 1s · done 5:21 PM",
+    "❯",
+    "  ⏸ manual mode on · ? for shortcuts"
+   ],
+   "options": []
+  }
+ },
+ "none_idle_plain": {
+  "normal": null,
+  "forced": {
+   "kind": "unknown",
+   "title": "",
+   "lines": [
+    " ▐▛███▛█   Claude Code v2.1.330",
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   /run/user/1000/cbtrust-test",
+    "❯ Try \"write a test for <filepath>\"",
+    "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                                                                                                                               ◐ medium · /effort"
+   ],
+   "options": []
+  }
+ },
+ "none_idle_skin": {
+  "normal": null,
+  "forced": {
+   "kind": "unknown",
+   "title": "",
+   "lines": [
+    " ▐▛███▛█   Claude Code v2.1.330",
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   ~/scratch/trustdir",
+    "                                                                                                                                                                                    ◐ medium · /effort",
+    "❯ Try \"refactor <filepath>\"",
+    "  trustdir | [░░░░░░░░░░░░░░░] 1000K left | Haiku 5.5 | ses 0.0%",
+    "  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀arch 23.6%",
+    "  ⏸ manual mode on · ← for agents"
+   ],
+   "options": []
+  }
+ },
+ "permission_bash": {
+  "normal": {
+   "kind": "permission",
+   "title": "Do you want to proceed?",
+   "lines": [
+    "      1 hi",
+    "● I created /run/user/1000/cbtrust-test/hello.txt with the contents hi. I didn't re-read the file to check it, since the write reported success.",
+    "✻ Baked for 5s · done 5:20 PM",
+    "❯ Run this exact Bash command and nothing else: wc -c hello.txt",
+    "  Read 1 file (ctrl+o to expand)",
+    "● wc -c hello.txt reports 2 bytes, which matches the two characters hi.",
+    "✻ Brewed for 2s · done 5:21 PM",
+    "❯ Run this exact Bash command: touch made.txt",
+    "● Bash(touch made.txt)",
+    "  ⎿  Waiting…",
+    " Bash command",
+    " Tip: auto mode handles these prompts for you — choose \"switch to auto mode\" below",
+    " Create empty file made.txt",
+    " touch made.txt",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. Yes, and always allow access to /run/user/1000/cbtrust-test from this project",
+    "   3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+    "   4. No",
+    " Esc to cancel · Tab to amend"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Yes",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Yes, and always allow access to /run/user/1000/cbtrust-test from this project",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    },
+    {
+     "key": "4",
+     "label": "No",
+     "keys": [
+      "4"
+     ],
+     "selected": false
+    }
+   ]
+  },
+  "forced": {
+   "kind": "permission",
+   "title": "Do you want to proceed?",
+   "lines": [
+    "      1 hi",
+    "● I created /run/user/1000/cbtrust-test/hello.txt with the contents hi. I didn't re-read the file to check it, since the write reported success.",
+    "✻ Baked for 5s · done 5:20 PM",
+    "❯ Run this exact Bash command and nothing else: wc -c hello.txt",
+    "  Read 1 file (ctrl+o to expand)",
+    "● wc -c hello.txt reports 2 bytes, which matches the two characters hi.",
+    "✻ Brewed for 2s · done 5:21 PM",
+    "❯ Run this exact Bash command: touch made.txt",
+    "● Bash(touch made.txt)",
+    "  ⎿  Waiting…",
+    " Bash command",
+    " Tip: auto mode handles these prompts for you — choose \"switch to auto mode\" below",
+    " Create empty file made.txt",
+    " touch made.txt",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. Yes, and always allow access to /run/user/1000/cbtrust-test from this project",
+    "   3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+    "   4. No",
+    " Esc to cancel · Tab to amend"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Yes",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Yes, and always allow access to /run/user/1000/cbtrust-test from this project",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    },
+    {
+     "key": "4",
+     "label": "No",
+     "keys": [
+      "4"
+     ],
+     "selected": false
+    }
+   ]
+  }
+ },
+ "permission_create_file": {
+  "normal": {
+   "kind": "permission",
+   "title": "Do you want to create hello.txt?",
+   "lines": [
+    "● Updated plan",
+    "  ⎿  /plan to preview",
+    "● Approved Claude's plan",
+    "  ⎿  Plan saved to: ~/.claude/plans/plan-create-a-file-twinkly-quilt-of-079c1b88-5623-4978-a8bb-3b33bc9894b7.md · /plan to edit",
+    "     Plan",
+    "     Context",
+    "     Create a simple text file as requested.",
+    "     Steps",
+    "     1. Create /run/user/1000/cbtrust-test/hello.txt containing hi.",
+    "     Verification",
+    "     Read the file and confirm it contains hi.",
+    "● Write(hello.txt)",
+    " Create file",
+    " hello.txt",
+    "  1 hi",
+    " Do you want to create hello.txt?",
+    " ❯ 1. Yes",
+    "   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+    "   3. No",
+    " Esc to cancel · Tab to amend"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Yes",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "No",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    }
+   ]
+  },
+  "forced": {
+   "kind": "permission",
+   "title": "Do you want to create hello.txt?",
+   "lines": [
+    "● Updated plan",
+    "  ⎿  /plan to preview",
+    "● Approved Claude's plan",
+    "  ⎿  Plan saved to: ~/.claude/plans/plan-create-a-file-twinkly-quilt-of-079c1b88-5623-4978-a8bb-3b33bc9894b7.md · /plan to edit",
+    "     Plan",
+    "     Context",
+    "     Create a simple text file as requested.",
+    "     Steps",
+    "     1. Create /run/user/1000/cbtrust-test/hello.txt containing hi.",
+    "     Verification",
+    "     Read the file and confirm it contains hi.",
+    "● Write(hello.txt)",
+    " Create file",
+    " hello.txt",
+    "  1 hi",
+    " Do you want to create hello.txt?",
+    " ❯ 1. Yes",
+    "   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+    "   3. No",
+    " Esc to cancel · Tab to amend"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Yes",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "No",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    }
+   ]
+  }
+ },
+ "plan_approval": {
+  "normal": {
+   "kind": "menu",
+   "title": "Claude has written up a plan and is ready to execute. Would you like to proceed?",
+   "lines": [
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   /run/user/1000/cbtrust-test",
+    "❯ Plan: create a file hello.txt containing hi. Do not explore; immediately present this one-step plan with ExitPlanMode.",
+    "● Updated plan",
+    "  ⎿  /plan to preview",
+    " Ready to code?",
+    " Here is Claude's plan:",
+    " Plan",
+    " Context",
+    " Create a simple text file as requested.",
+    " Steps",
+    " 1. Create /run/user/1000/cbtrust-test/hello.txt containing hi.",
+    " Verification",
+    " Read the file and confirm it contains hi.",
+    " Claude has written up a plan and is ready to execute. Would you like to proceed?",
+    " ❯ 1. Yes, and use auto mode",
+    "   2. Yes, manually approve edits",
+    "   3. Tell Claude what to change",
+    "      shift+tab to approve with this feedback",
+    " ctrl+g to edit in nano · ~/.claude/plans/plan-create-a-file-twinkly-quilt-of-079c1b88-5623-4978-a8bb-3b33bc9894b7.md"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Yes, and use auto mode",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Yes, manually approve edits",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "Tell Claude what to change",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    }
+   ]
+  },
+  "forced": {
+   "kind": "menu",
+   "title": "Claude has written up a plan and is ready to execute. Would you like to proceed?",
+   "lines": [
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   /run/user/1000/cbtrust-test",
+    "❯ Plan: create a file hello.txt containing hi. Do not explore; immediately present this one-step plan with ExitPlanMode.",
+    "● Updated plan",
+    "  ⎿  /plan to preview",
+    " Ready to code?",
+    " Here is Claude's plan:",
+    " Plan",
+    " Context",
+    " Create a simple text file as requested.",
+    " Steps",
+    " 1. Create /run/user/1000/cbtrust-test/hello.txt containing hi.",
+    " Verification",
+    " Read the file and confirm it contains hi.",
+    " Claude has written up a plan and is ready to execute. Would you like to proceed?",
+    " ❯ 1. Yes, and use auto mode",
+    "   2. Yes, manually approve edits",
+    "   3. Tell Claude what to change",
+    "      shift+tab to approve with this feedback",
+    " ctrl+g to edit in nano · ~/.claude/plans/plan-create-a-file-twinkly-quilt-of-079c1b88-5623-4978-a8bb-3b33bc9894b7.md"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Yes, and use auto mode",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Yes, manually approve edits",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "Tell Claude what to change",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    }
+   ]
+  }
+ },
+ "question_skin": {
+  "normal": {
+   "kind": "question",
+   "title": "Which color do you prefer?",
+   "lines": [
+    " ▐▛███▛█   Claude Code v2.1.330",
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   ~/scratch/trustdir",
+    "╭────────────────────────────────────────────────────────────────────────────────────────────────╮",
+    "│ Use the AskUserQuestion tool to ask me which color I prefer: red, green or blue. Nothing else. │",
+    "╰────────────────────────────────────────────────────────────────────────────────────────────────╯",
+    "┃",
+    "●─ Other 1  ▸",
+    "▍ Color",
+    " ☐ Color",
+    "Which color do you prefer?",
+    "❯ 1. Red",
+    "     Red",
+    "  2. Green",
+    "     Green",
+    "  3. Blue",
+    "     Blue",
+    "  4. Type something.",
+    "  5. Chat about this",
+    "Enter to select · ↑/↓ to navigate · Esc to cancel"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Red",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Green",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "Blue",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    },
+    {
+     "key": "4",
+     "label": "Type something.",
+     "keys": [
+      "4"
+     ],
+     "selected": false
+    },
+    {
+     "key": "5",
+     "label": "Chat about this",
+     "keys": [
+      "5"
+     ],
+     "selected": false
+    }
+   ]
+  },
+  "forced": {
+   "kind": "question",
+   "title": "Which color do you prefer?",
+   "lines": [
+    " ▐▛███▛█   Claude Code v2.1.330",
+    "▝▜██████▀  Haiku 5.5 · Claude Max",
+    " ▝▝   ▝▝   ~/scratch/trustdir",
+    "╭────────────────────────────────────────────────────────────────────────────────────────────────╮",
+    "│ Use the AskUserQuestion tool to ask me which color I prefer: red, green or blue. Nothing else. │",
+    "╰────────────────────────────────────────────────────────────────────────────────────────────────╯",
+    "┃",
+    "●─ Other 1  ▸",
+    "▍ Color",
+    " ☐ Color",
+    "Which color do you prefer?",
+    "❯ 1. Red",
+    "     Red",
+    "  2. Green",
+    "     Green",
+    "  3. Blue",
+    "     Blue",
+    "  4. Type something.",
+    "  5. Chat about this",
+    "Enter to select · ↑/↓ to navigate · Esc to cancel"
+   ],
+   "options": [
+    {
+     "key": "1",
+     "label": "Red",
+     "keys": [
+      "1"
+     ],
+     "selected": true
+    },
+    {
+     "key": "2",
+     "label": "Green",
+     "keys": [
+      "2"
+     ],
+     "selected": false
+    },
+    {
+     "key": "3",
+     "label": "Blue",
+     "keys": [
+      "3"
+     ],
+     "selected": false
+    },
+    {
+     "key": "4",
+     "label": "Type something.",
+     "keys": [
+      "4"
+     ],
+     "selected": false
+    },
+    {
+     "key": "5",
+     "label": "Chat about this",
+     "keys": [
+      "5"
+     ],
+     "selected": false
+    }
+   ]
+  }
+ },
+ "trust_dialog": {
+  "normal": {
+   "kind": "trust",
+   "title": "Trust this folder? /run/user/1000/cbtrust-test",
+   "lines": [
+    " Accessing workspace:",
+    " /run/user/1000/cbtrust-test",
+    " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this",
+    " folder first.",
+    " Claude Code'll be able to read, edit, and execute files here.",
+    " Security guide",
+    " ❯ No, exit",
+    "   Yes, I trust this folder",
+    " Enter to confirm · Esc to cancel"
+   ],
+   "options": [
+    {
+     "key": "Enter",
+     "label": "No, exit",
+     "keys": [
+      "Enter"
+     ],
+     "selected": true
+    },
+    {
+     "key": "Down",
+     "label": "Yes, I trust this folder",
+     "keys": [
+      "Down",
+      "Enter"
+     ],
+     "selected": false
+    }
+   ]
+  },
+  "forced": {
+   "kind": "trust",
+   "title": "Trust this folder? /run/user/1000/cbtrust-test",
+   "lines": [
+    " Accessing workspace:",
+    " /run/user/1000/cbtrust-test",
+    " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this",
+    " folder first.",
+    " Claude Code'll be able to read, edit, and execute files here.",
+    " Security guide",
+    " ❯ No, exit",
+    "   Yes, I trust this folder",
+    " Enter to confirm · Esc to cancel"
+   ],
+   "options": [
+    {
+     "key": "Enter",
+     "label": "No, exit",
+     "keys": [
+      "Enter"
+     ],
+     "selected": true
+    },
+    {
+     "key": "Down",
+     "label": "Yes, I trust this folder",
+     "keys": [
+      "Down",
+      "Enter"
+     ],
+     "selected": false
+    }
+   ]
+  }
+ },
+ "trust_dialog_moved": {
+  "normal": {
+   "kind": "trust",
+   "title": "Trust this folder? /run/user/1000/cbtrust-test",
+   "lines": [
+    " Accessing workspace:",
+    " /run/user/1000/cbtrust-test",
+    " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this",
+    " folder first.",
+    " Claude Code'll be able to read, edit, and execute files here.",
+    " Security guide",
+    "   No, exit",
+    " ❯ Yes, I trust this folder",
+    " Enter to confirm · Esc to cancel"
+   ],
+   "options": [
+    {
+     "key": "Up",
+     "label": "No, exit",
+     "keys": [
+      "Up",
+      "Enter"
+     ],
+     "selected": false
+    },
+    {
+     "key": "Enter",
+     "label": "Yes, I trust this folder",
+     "keys": [
+      "Enter"
+     ],
+     "selected": true
+    }
+   ]
+  },
+  "forced": {
+   "kind": "trust",
+   "title": "Trust this folder? /run/user/1000/cbtrust-test",
+   "lines": [
+    " Accessing workspace:",
+    " /run/user/1000/cbtrust-test",
+    " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this",
+    " folder first.",
+    " Claude Code'll be able to read, edit, and execute files here.",
+    " Security guide",
+    "   No, exit",
+    " ❯ Yes, I trust this folder",
+    " Enter to confirm · Esc to cancel"
+   ],
+   "options": [
+    {
+     "key": "Up",
+     "label": "No, exit",
+     "keys": [
+      "Up",
+      "Enter"
+     ],
+     "selected": false
+    },
+    {
+     "key": "Enter",
+     "label": "Yes, I trust this folder",
+     "keys": [
+      "Enter"
+     ],
+     "selected": true
+    }
+   ]
+  }
+ }
+}

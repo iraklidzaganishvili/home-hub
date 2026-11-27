@@ -1,0 +1,79 @@
+{
+ "title": "[Image #1] what is this?",
+ "events": [
+  "user",
+  "assistant",
+  "assistant",
+  "turn_end",
+  "user",
+  "assistant",
+  "assistant",
+  "turn_end"
+ ],
+ "messages": [
+  {
+   "id": "4e04149b-4fcc-5d75-a93b-b71e8ec7429f",
+   "chatId": "chat-1",
+   "seq": 1,
+   "role": "user",
+   "text": "[Image #1] what is this?",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1794231138.724,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "0c8b5d19-c400-55ee-acb4-28343810adef",
+   "chatId": "chat-1",
+   "seq": 2,
+   "role": "assistant",
+   "text": "Assistant reply 1, first paragraph.\n\nSecond paragraph.",
+   "status": "done",
+   "activity": [
+    "🖼 image"
+   ],
+   "attachments": [],
+   "created": 1794231142.831,
+   "model": "claude-haiku-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "e893eac5-2dae-5383-b6f0-10f89ff9b278",
+   "chatId": "chat-1",
+   "seq": 3,
+   "role": "user",
+   "text": "🖼 image",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1794231600.724,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "f37941e5-47b6-58fb-93fb-04c3d7d8f5f2",
+   "chatId": "chat-1",
+   "seq": 4,
+   "role": "assistant",
+   "text": "Assistant reply 1, first paragraph.\n\nSecond paragraph.",
+   "status": "done",
+   "activity": [
+    "🖼 image"
+   ],
+   "attachments": [],
+   "created": 1794231600.831,
+   "model": "claude-haiku-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  }
+ ]
+}

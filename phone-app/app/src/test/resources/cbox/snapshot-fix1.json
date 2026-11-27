@@ -1,0 +1,14 @@
+{"session":{"id":"s1","sid":"s1","title":"","cwd":"C:\\Users\\User\\code","model":"sonnet","effort":"medium","created":1763760000,
+  "last_active":1763760100,"state":"waiting","window":false,"agents_running":0,"viewer_available":true,
+  "prompt":{"kind":"permission","title":"Bash command","revision":12,"lines":["ls -la","Do you want to proceed?"],
+   "options":[{"id":"yes","key":"1","label":"Yes","keys":["1"],"selected":true},
+              {"id":"always","key":"2","label":"Yes, and don't ask again","keys":["2"]},
+              {"id":"opt-2","key":"Down","label":"No","keys":["Down","Down","Enter","rm -rf"]}]}},
+ "messages":[
+  {"id":"u1","chatId":"s1","seq":4,"role":"user","text":"list files","status":"done","created":1763760005,
+   "client_id":"0b7f6a1e-2c55-4d7e-9a43-6f0d7c1f1a01","delivery":"delivered"},
+  {"id":"0b7f6a1e-2c55-4d7e-9a43-6f0d7c1f1a02","chatId":"s1","seq":5,"role":"user","text":"and sizes","status":"done",
+   "created":1763760006,"client_id":"0b7f6a1e-2c55-4d7e-9a43-6f0d7c1f1a02","delivery":"failed","error":"paste failed"},
+  {"id":"a1","chatId":"s1","seq":6,"role":"assistant","text":"Running ls","status":"streaming","created":1763760007,"delivery":"weird"}
+ ],
+ "tree":[],"cursor":"b1-88","now":1763760100,"has_more":true,"viewer_available":false}

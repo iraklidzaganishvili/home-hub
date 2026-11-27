@@ -1,0 +1,17 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291240.0,
+  "id": "afg001",
+  "label": "list the docs",
+  "model": "sonnet",
+  "parent": null,
+  "started": 1795291202.0,
+  "state": "done",
+  "tokens": 6052,
+  "turn": "00000000-0000-4000-8000-000000000002",
+  "type": "researcher"
+ }
+]

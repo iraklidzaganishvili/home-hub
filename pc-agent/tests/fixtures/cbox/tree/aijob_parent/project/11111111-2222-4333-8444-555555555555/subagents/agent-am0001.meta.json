@@ -1,0 +1,9 @@
+{
+ "agentType": "coder",
+ "description": "manager",
+ "toolUseId": "toolu_m",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

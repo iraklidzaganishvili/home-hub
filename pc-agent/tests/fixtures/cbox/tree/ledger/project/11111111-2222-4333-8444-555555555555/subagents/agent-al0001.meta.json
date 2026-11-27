@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "done one",
+ "toolUseId": "toolu_l1",
+ "spawnDepth": 1,
+ "requestShape": "foreground",
+ "model": "opus",
+ "effort": "medium"
+}

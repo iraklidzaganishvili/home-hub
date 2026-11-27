@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "to be killed",
+ "toolUseId": "toolu_k",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

@@ -1,0 +1,9 @@
+{"type": "user", "message": {"role": "user", "content": "scrubbed prompt 0"}, "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06", "timestamp": "2026-11-23T03:00:00.000Z"}
+{"type": "ai-title", "aiTitle": "Home Hub fixes", "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}
+{"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "scrubbed"}]}, "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}
+{"type": "user", "message": {"role": "user", "content": "scrubbed prompt 1"}, "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06", "timestamp": "2026-11-23T03:01:00.000Z"}
+{"type": "ai-title", "aiTitle": "Home Hub manual finish queue", "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}
+{"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "scrubbed"}]}, "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}
+{"type": "last-prompt", "lastPrompt": "check the queue", "leafUuid": "00000000-0000-4000-8000-00000000000a", "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}
+{"type": "last-prompt", "lastPrompt": "yes deploy it and push", "leafUuid": "00000000-0000-4000-8000-00000000000a", "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}
+{"type": "system", "subtype": "turn_duration", "sessionId": "92fbf4a6-4538-45f2-8b0f-23d031b0ea06"}

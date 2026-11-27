@@ -1,0 +1,41 @@
+{
+ "title": "User prompt 1.",
+ "events": [
+  "user",
+  "assistant",
+  "assistant",
+  "turn_end"
+ ],
+ "messages": [
+  {
+   "id": "b60ca775-3cba-48be-a762-693616680a72",
+   "chatId": "chat-1",
+   "seq": 1,
+   "role": "user",
+   "text": "User prompt 1.",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1794231138.724,
+   "model": null,
+   "error": null,
+   "agents": [],
+   "sites": []
+  },
+  {
+   "id": "ce04cdce-7503-4566-8dde-9e955d854b75",
+   "chatId": "chat-1",
+   "seq": 2,
+   "role": "assistant",
+   "text": "Assistant reply 1, first paragraph.\n\nSecond paragraph.",
+   "status": "done",
+   "activity": [],
+   "attachments": [],
+   "created": 1794231142.831,
+   "model": "claude-haiku-5-5",
+   "error": null,
+   "agents": [],
+   "sites": []
+  }
+ ]
+}

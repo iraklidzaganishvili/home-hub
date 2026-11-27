@@ -1,0 +1,10 @@
+{
+ "agentType": "Explore",
+ "description": "child",
+ "toolUseId": "toolu_c",
+ "spawnDepth": 2,
+ "requestShape": "foreground",
+ "model": "haiku",
+ "effort": "medium",
+ "parentAgentId": "ap0001"
+}

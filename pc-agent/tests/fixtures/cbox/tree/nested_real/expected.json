@@ -1,0 +1,32 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "low",
+  "ended": 1795298728.075,
+  "id": "a8b6a07fc73f35d53",
+  "label": "parent slow",
+  "model": "haiku",
+  "parent": null,
+  "started": 1795298654.134,
+  "state": "done",
+  "tokens": 37023,
+  "turn": "fd5ccd34-5239-409e-83a7-3a5f1b26bd75",
+  "type": "agent"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "low",
+  "ended": 1795298725.006,
+  "id": "a4c38e4a9d8200fef",
+  "label": "child slow",
+  "model": "haiku",
+  "parent": "a8b6a07fc73f35d53",
+  "started": 1795298657.76,
+  "state": "done",
+  "tokens": 28391,
+  "turn": "fd5ccd34-5239-409e-83a7-3a5f1b26bd75",
+  "type": "agent"
+ }
+]

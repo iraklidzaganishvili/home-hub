@@ -1,0 +1,47 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": null,
+  "id": "am0001",
+  "label": "manager",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "running",
+  "tokens": 3052,
+  "turn": "00000000-0000-4000-8000-000000000048",
+  "type": "coder"
+ },
+ {
+  "ai": "codex",
+  "badge": null,
+  "effort": "high",
+  "ended": null,
+  "id": "c0ffee01",
+  "label": "backend slice",
+  "model": "gpt-6.2-sol",
+  "parent": "am0001",
+  "started": 1795291220.0,
+  "state": "running",
+  "tokens": 48000,
+  "turn": "00000000-0000-4000-8000-000000000048",
+  "type": "codex"
+ },
+ {
+  "ai": "codex",
+  "badge": null,
+  "effort": "high",
+  "ended": 1795291270.0,
+  "id": "c0ffee02",
+  "label": "orphan",
+  "model": "gpt-6.2-sol",
+  "parent": null,
+  "started": 1795291225.0,
+  "state": "done",
+  "tokens": 1234,
+  "turn": null,
+  "type": "codex"
+ }
+]

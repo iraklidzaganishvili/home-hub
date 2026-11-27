@@ -1,0 +1,39 @@
+ ▐▛███▛█   Claude Code v2.1.330
+▝▜██████▀  Haiku 5.5 · Claude Max
+ ▝▝   ▝▝   ~\AppData\Local\Temp\.tmplkzThy\w0
+
+
+> enc one
+
+● I'm not sure what "enc one" means. Could you say more? For example:
+
+  - Encode something (base64, URL, or a cipher)? If so, what's the text or file?
+  - Encrypt or decrypt a file?
+  - Something about the enc encoder in one of your projects?
+
+✻ Cogitated for 3s · done 9:59 PM
+
+> enc three
+
+● I still don't know what "enc three" refers to. It looks like it could be a follow-up to "enc one," so the three items 
+  might be a set. Could you paste the three items, or the file names, and tell me what to do with them (for example,    
+  base64-encode, encrypt, or something in a project)?
+
+✻ Sautéed for 2s · done 9:59 PM
+
+> /model
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+    1.  Default (recommended)  Opus 5.5 · Best for everyday, complex tasks
+    2.  Opus 5.5               For complex work and everyday tasks
+    3.  Fable 5.2              For your toughest challenges
+    4.  Sonnet 5.5             Most efficient for simpler tasks
+  > 5.  Haiku 5.5 √            Fastest for quick answers
+    ▸   More models             
+
+  ◐ Medium effort (default) ←/→ to adjust
+
+  s to use this session only · Enter to save · Esc to cancel

@@ -1,0 +1,47 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": null,
+  "id": "ar0001",
+  "label": "research lead",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "running",
+  "tokens": 1152,
+  "turn": "00000000-0000-4000-8000-000000000053",
+  "type": "agent"
+ },
+ {
+  "ai": "codex",
+  "badge": null,
+  "effort": "high",
+  "ended": 1795291300.0,
+  "id": "c0de0001",
+  "label": "fix the bot",
+  "model": "gpt-6.2-sol",
+  "parent": null,
+  "started": 1795291207.0,
+  "state": "done",
+  "tokens": null,
+  "turn": "00000000-0000-4000-8000-000000000053",
+  "type": "codex"
+ },
+ {
+  "ai": "agy",
+  "badge": null,
+  "effort": "high",
+  "ended": null,
+  "id": "a9e00001",
+  "label": "read the docs",
+  "model": "Gemini 3.8 F",
+  "parent": "ar0001",
+  "started": 1795291212.0,
+  "state": "running",
+  "tokens": null,
+  "turn": "00000000-0000-4000-8000-000000000053",
+  "type": "agy"
+ }
+]

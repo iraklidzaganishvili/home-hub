@@ -1,0 +1,16 @@
+ ▐▛███▛█   Claude Code v2.1.330
+▝▜██████▀  Haiku 5.5 · Claude Max
+ ▝▝   ▝▝   ~\AppData\Local\home-hub-cbox-scen\work\w2
+
+> Give me two options
+
+● Pick one:
+  1. Yes
+  2. No
+  Press Enter to continue · Esc to cancel
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ───── Haiku 5.5 | [░░░░░░░░░░░░░░░] 200K left | 0% ~ 19% →1d20h | ses 0.0% · pc 50.4% · lap 33.5% · other ? ──────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

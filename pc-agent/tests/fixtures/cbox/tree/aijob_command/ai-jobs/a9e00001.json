@@ -1,0 +1,14 @@
+{
+ "id": "a9e00001",
+ "backend": "agy",
+ "label": "read the docs",
+ "cwd": "C:\\Users\\user\\proj",
+ "session": "11111111-2222-4333-8444-555555555555:11111111-2222-4333-8444-555555555555",
+ "model": "Gemini 3.8 Flash (High)",
+ "effort": "high",
+ "started": 1795291212000,
+ "ended": null,
+ "state": "running",
+ "tokens": null,
+ "parent": null
+}

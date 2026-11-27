@@ -1,0 +1,3 @@
+{"event":"SubagentStart","ts":1795291201.05,"agent_id":"ah0001"}
+{"event":"SubagentStart","ts":1795291202.05,"agent_id":"ah0002"}
+{"event":"SubagentStop","ts":1795291231.0,"agent_id":"ah0001"}

@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "research lead",
+ "toolUseId": "toolu_r",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

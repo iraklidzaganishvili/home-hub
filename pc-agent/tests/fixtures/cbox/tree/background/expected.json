@@ -1,0 +1,32 @@
+[
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": 1795291290.0,
+  "id": "abg001",
+  "label": "slow job",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "done",
+  "tokens": 8052,
+  "turn": "00000000-0000-4000-8000-000000000008",
+  "type": "agent"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": null,
+  "id": "abg002",
+  "label": "still going",
+  "model": "haiku",
+  "parent": null,
+  "started": 1795291203.0,
+  "state": "running",
+  "tokens": 1352,
+  "turn": "00000000-0000-4000-8000-000000000008",
+  "type": "agent"
+ }
+]

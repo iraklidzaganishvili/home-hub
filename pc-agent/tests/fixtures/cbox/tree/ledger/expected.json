@@ -1,0 +1,32 @@
+[
+ {
+  "ai": "claude",
+  "badge": "PARTIAL",
+  "effort": "medium",
+  "ended": 1795291220.0,
+  "id": "al0001",
+  "label": "done one",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291201.0,
+  "state": "done",
+  "tokens": 1062,
+  "turn": "00000000-0000-4000-8000-000000000067",
+  "type": "agent"
+ },
+ {
+  "ai": "claude",
+  "badge": null,
+  "effort": "medium",
+  "ended": null,
+  "id": "al0002",
+  "label": "running one",
+  "model": "opus",
+  "parent": null,
+  "started": 1795291221.0,
+  "state": "running",
+  "tokens": 1062,
+  "turn": "00000000-0000-4000-8000-000000000067",
+  "type": "agent"
+ }
+]

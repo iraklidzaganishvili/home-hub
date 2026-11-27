@@ -1,0 +1,9 @@
+{
+ "agentType": "general-purpose",
+ "description": "hooked",
+ "toolUseId": "toolu_h1",
+ "spawnDepth": 1,
+ "requestShape": "background",
+ "model": "opus",
+ "effort": "medium"
+}

@@ -1,0 +1,26 @@
+: heartbeat
+
+id: 10
+event: session
+data: {"session":{"id":"s1","state":"starting","created":5,"cwd":"/home/user"}}
+
+id: 11
+event: status
+data: {"session_id":"s1","state":"waiting","activity":null,"prompt":{"kind":"menu","title":"Pick","lines":[],"options":[{"key":"1","label":"A"}]}}
+
+id: 12
+event: message
+data: {"session_id":"s1","message":{"id":"u1","chatId":"s1","seq":1,"role":"user","text":"hi","status":"done","created":6}}
+
+id: 13
+event: tree
+data: {"session_id":"s1","nodes":[{"id":"n1","ai":"agy","type":"agy","label":"sweep","state":"running","started":7}],"now":20}
+
+id: 14
+event: mystery
+data: {"x":1}
+
+id: 15
+event: reset
+data: {}
+
