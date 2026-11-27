@@ -1,0 +1,3 @@
+discord:
+  channels:
+    - "YOUR_EMAILS_CHANNEL_ID"  # #emails: direct chat + classification deliveries
