@@ -6,6 +6,8 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -22,12 +24,11 @@ import com.ikohub.claude.CBoxAttach
 import com.ikohub.claude.CBoxSession
 import com.ikohub.claude.CBoxSource
 import com.ikohub.claude.CBoxState
-import com.ikohub.claude.NO_COMPUTER_SESSIONS
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 1.9.0 (feedback): one button with the current chat's name + state dot → full screen Phone sessions / Computer sessions + New chat. */
+/** 1.9.0 (feedback): one button with the current chat's name + state dot → full screen Phone chats / PC chats + New chat. */
 class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
 
     private fun pc(id: String, title: String, state: CBoxState = CBoxState.Idle, attach: CBoxAttach = CBoxAttach.Ok): CBoxSession =
@@ -43,17 +44,15 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         tab("one").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "working"))
         assertEquals("no chip strip any more: the other chat isn't on the top row", 0, count("pc chat"))
         openSessions()
-        text("Phone sessions").assertIsDisplayed()
-        text("Computer sessions").assertIsDisplayed()
+        text("1 running · 1 needs you").assertIsDisplayed()
         sessionRow("one").assertIsDisplayed()
         // dot · name · folder · age · needs you
-        sessionRow("pc chat").assert(hasText("pc-a")).assert(hasText("needs you"))
+        // R2 2.1: the second line says what it asks (no prompt here: "Waiting for an answer"), not the folder.
+        sessionRow("pc chat").assert(hasText("Waiting for an answer"))
         assertEquals("needs you", sessionRow("pc chat").fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription))
         assertEquals(true, sessionRow("one").fetchSemanticsNode().config.getOrNull(SemanticsProperties.Selected))
-        // Phone above Computer.
-        val phoneTop = rule.onNodeWithText("Phone sessions").fetchSemanticsNode().boundsInRoot.top
-        val pcTop = rule.onNodeWithText("Computer sessions").fetchSemanticsNode().boundsInRoot.top
-        assertTrue(phoneTop < pcTop)
+        // What needs the user stands above what runs by itself.
+        assertTrue(sessionRow("pc chat").fetchSemanticsNode().boundsInRoot.top < sessionRow("one").fetchSemanticsNode().boundsInRoot.top)
         sessionRow("pc chat").performScrollTo().performClick(); idle()
         tab("pc chat").assertIsDisplayed()
         text("computer chat").assertIsDisplayed()
@@ -61,13 +60,12 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
     }
 
     @Test
-    fun noComputerChatsSaysSo() {
+    fun backLeavesTheListForTheOpenChat() {
         add(session("s1", "one"), assistant("a1", 1, "hi"))
         launch()
         openSessions()
-        text(NO_COMPUTER_SESSIONS).assertIsDisplayed()
-        clickDesc("Close")
-        assertEquals("Close leaves the sessions screen", 0, count("Computer sessions"))
+        closeSessions()
+        assertTrue("Back leaves the list", !listShown())
         text("hi").assertIsDisplayed()
     }
 
@@ -76,7 +74,7 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         add(session("s1", "one"), assistant("a1", 1, "hi"))
         launch()
         newTab()
-        assertEquals("the sessions screen made way for the sheet", 0, count("Phone sessions"))
+        assertEquals("the sessions screen made way for the sheet", false, listShown())
         rule.onNodeWithText("Start Claude").performScrollTo().assertIsDisplayed()
     }
 
@@ -86,14 +84,55 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         add(session("s2", "two", created = 2.0), assistant("b1", 1, "second"))
         launch()
         longPressTab("two")
-        listOf("Rename", "End session").forEach { text(it).assertIsDisplayed() }
+        listOf("Rename", "End chat").forEach { text(it).assertIsDisplayed() }
         click("Rename")
         text("Rename tab").assertIsDisplayed()
-        assertEquals("the screen closed for the dialog", 0, count("Phone sessions"))
+        assertEquals("the screen closed for the dialog", false, listShown())
         click("Cancel")
         longPressTab("two")
-        click("End session")
-        text("End this session?").assertIsDisplayed()
+        click("End chat")
+        // 12-03: no confirm; the list stays with the row gone and "Chat ended · Undo" over it.
+        text(com.ikohub.claude.CHAT_ENDED).assertIsDisplayed()
+        assertTrue(listShown())
+        assertEquals(0, rule.onAllNodes(hasText("two") and hasTestTag(com.ikohub.claude.CBOX_SESSION_ROW)).fetchSemanticsNodes().size)
+    }
+
+    /** 12-03: one swipe right to left on a phone row ends it (after the undo window); a PC row doesn't swipe. */
+    @Test
+    fun swipingAPhoneRowEndsItWithUndoAndAPcRowStays() {
+        add(session("s1", "one"), assistant("a1", 1, "hi"))
+        add(session("s2", "two", created = 2.0), assistant("b1", 1, "second"))
+        add(pc("pc-a", "pc chat"), assistant("c1", 1, "computer chat"))
+        launch()
+        openSessions()
+        sessionRow("pc chat").performScrollTo().performTouchInput { swipeLeft() }; idle()
+        assertEquals(0, count(com.ikohub.claude.CHAT_ENDED))
+        assertTrue(fake.calls.none { it.startsWith("patch") || it.startsWith("end") })
+        // An unswipeable row takes the gesture as a tap (it opens that chat, as before): back to the list.
+        openSessions()
+        sessionRow("two").performScrollTo().performTouchInput { swipeLeft() }; idle()
+        text(com.ikohub.claude.CHAT_ENDED).assertIsDisplayed()
+        assertEquals(0, rule.onAllNodes(hasText("two") and hasTestTag(com.ikohub.claude.CBOX_SESSION_ROW)).fetchSemanticsNodes().size)
+        assertTrue("nothing sent inside the window", fake.calls.none { it.startsWith("patch") || it.startsWith("end") })
+        sendWaitingEnd()
+        assertTrue("patch s2 title=null archived=true" in fake.calls)
+        assertEquals(0, count(com.ikohub.claude.CHAT_ENDED))
+    }
+
+    /** A short swipe springs back: nothing ends. */
+    @Test
+    fun aShortSwipeEndsNothing() {
+        add(session("s1", "one"), assistant("a1", 1, "hi"))
+        launch()
+        openSessions()
+        sessionRow("one").performTouchInput {
+            down(centerRight - androidx.compose.ui.geometry.Offset(8f, 0f))
+            moveBy(androidx.compose.ui.geometry.Offset(-width * 0.2f, 0f), delayMillis = 300)
+            up()
+        }
+        idle()
+        assertEquals(0, count(com.ikohub.claude.CHAT_ENDED))
+        sessionRow("one").assertExists()
     }
 
     @Test
@@ -103,7 +142,7 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         launch()
         longPressTab("pc chat")
         assertEquals(0, count("Rename"))
-        assertEquals(0, count("End session"))
+        assertEquals(0, count("End chat"))
     }
 
     @Test
@@ -119,9 +158,37 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         rule.onNodeWithContentDescription("Show on PC").assertIsDisplayed()
         clickDesc("More")
         text("History").assertIsDisplayed()
-        listOf("Rename", "End session", "Raw screen").forEach { assertEquals(it, 0, count(it)) }
+        listOf("Rename", "End chat", "Raw screen").forEach { assertEquals(it, 0, count(it)) }
         // Sending and Interrupt stay: the composer is there while the PC tab is reachable.
         composer().assertExists()
+    }
+
+    /** 1.23.0: a PC chat the PC can close ends like a phone chat (swipe, long press, ⋮), and is never archived. */
+    @Test
+    fun aPcChatThePcCanCloseEndsWithASwipeAndUndo() {
+        fake.pcEnds = true
+        add(session("s1", "one"), assistant("a1", 1, "hi"))
+        add(pc("pc-a", "pc chat").copy(canEnd = true), assistant("c1", 1, "computer chat"))
+        launch()
+        openSessions()
+        sessionRow("pc chat").performScrollTo().performTouchInput { swipeLeft() }; idle()
+        text(com.ikohub.claude.CHAT_ENDED).assertIsDisplayed()
+        assertTrue("nothing sent inside the window", fake.calls.none { it.startsWith("end") })
+        sendWaitingEnd()
+        assertEquals(listOf("end pc-a"), fake.calls.filter { it.startsWith("end") || it.startsWith("patch") })
+        assertEquals(0, rule.onAllNodes(hasText("pc chat") and hasTestTag(com.ikohub.claude.CBOX_SESSION_ROW)).fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun aClosablePcChatsMenusOfferEndButNoRename() {
+        add(session("s1", "one"), assistant("a1", 1, "hi"))
+        add(pc("pc-a", "pc chat").copy(canEnd = true), assistant("c1", 1, "computer chat"))
+        launch()
+        longPressTab("pc chat")
+        text("End chat").assertIsDisplayed()
+        listOf("Rename", "Close", "Resume").forEach { assertEquals(it, 0, count(it)) }
+        click("End chat")
+        text(com.ikohub.claude.CHAT_ENDED).assertIsDisplayed()
     }
 
     @Test
@@ -132,7 +199,7 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         assertTrue(count(CANT_REACH_PC_TAB) >= 1)
         assertEquals("no text field", 0, rule.onAllNodes(androidx.compose.ui.test.hasSetTextAction()).fetchSemanticsNodes().size)
         openSessions()
-        sessionRow("pc chat").assert(hasText("read-only"))
+        sessionRow("pc chat").assert(androidx.compose.ui.test.hasContentDescription("read-only")) // R2 2.1: a lock after the title
     }
 
     /** Review P2: rows are keyed by id, so an open long-press menu stays on its chat when the list re-sorts live. */
@@ -153,19 +220,8 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
 
     /**
      * 1.9.1 (the user: "top buttons X doesnt work most of the time"): a real finger wobbles a pixel or two between down and
-     * up. performClick sends no move, so the old tests passed; a tap with a move under the touch slop must still close.
+     * up. performClick sends no move, so the old tests passed; a tap with a move under the touch slop must still open.
      */
-    @Test
-    fun aWobblyTapOnTheCloseXStillLeavesTheSessionsScreen() {
-        add(session("s1", "one"), assistant("a1", 1, "hi"))
-        launch()
-        openSessions()
-        rule.onNodeWithContentDescription("Close").performTouchInput { down(center); moveBy(Offset(1.5f, 1f)); up() }
-        idle()
-        assertEquals("one wobbly tap on X leaves the sessions screen", 0, count("Computer sessions"))
-        text("hi").assertIsDisplayed()
-    }
-
     @Test
     fun aWobblyTapOnARowOpensThatChat() {
         add(session("s1", "one"), assistant("a1", 1, "phone chat"))
@@ -174,16 +230,8 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         openSessions()
         sessionRow("one").performScrollTo().performTouchInput { down(center); moveBy(Offset(-1f, 1.5f)); up() }
         idle()
-        assertEquals(0, count("Computer sessions"))
+        assertTrue(!listShown())
         text("phone chat").assertIsDisplayed()
-    }
-
-    @Test
-    fun theCloseXIsAtLeast48dpToTouch() {
-        add(session("s1", "one"), assistant("a1", 1, "hi"))
-        launch()
-        openSessions()
-        rule.onNodeWithContentDescription("Close").assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
     }
 
     /** The screen still covers the chat: a tap where the chat's ⋮ sits (under the screen) opens nothing. */
@@ -196,6 +244,6 @@ class ClaudeBoxSessionsUiTest : CBoxUiTestBase() {
         rule.onRoot().performTouchInput { down(more); up() }
         idle()
         assertEquals("the chat's ⋮ menu stayed shut", 0, count("History"))
-        text("Phone sessions").assertIsDisplayed()
+        assertTrue(listShown())
     }
 }

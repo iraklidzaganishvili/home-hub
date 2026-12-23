@@ -137,6 +137,26 @@ class CBoxNeedsAttachTest {
     }
 
     @Test
+    fun aPastedPictureGetsAnExtensionAndOtherFilesKeepTheirName() {
+        assertEquals("image.png", attachmentName(null, "image/png", "png"))
+        assertEquals("image.jpg", attachmentName("  ", "image/jpeg", "jpg"))
+        assertEquals("file.zip", attachmentName(null, "application/zip", "zip"))
+        assertEquals("file", attachmentName(null, null, null))
+        assertEquals("clip_1.webp", attachmentName("clip_1", "image/webp", "webp"))
+        // A dot that starts no extension.
+        assertEquals("Screenshot 10.22.15.png", attachmentName("Screenshot 10.22.15", "image/png", "png"))
+        assertEquals("shot.PNG", attachmentName("shot.PNG", "image/png", "png"))
+        assertEquals("song.mp3", attachmentName("song.mp3", "audio/mpeg", "mp3"))
+        assertEquals("clip.3gp", attachmentName("clip.3gp", "video/3gpp", "3gp"))
+        // Any other type: the name is the owner's business.
+        for (n in listOf("Makefile", "notes", "data.parquet", "build.gradle.kts", "ფაილი.tar.gz"))
+            assertEquals(n, attachmentName(n, "text/plain", "txt"))
+        val long = attachmentName("a".repeat(255), "image/png", "png")
+        assertTrue(long, long.length == 255 && long.endsWith(".png") && pcAccepts(long))
+        assertEquals("a_b.txt", attachmentName("a\u0085b.txt"))
+    }
+
+    @Test
     fun editedFilesComeBackReadyUnderTheirIds() {
         val back = editedFiles(listOf(CBoxFile("a (2).png", "a.png")))
         assertEquals("a.png", back.single().name)

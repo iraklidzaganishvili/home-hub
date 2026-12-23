@@ -1,0 +1,45 @@
+ ▐▛███▛█   Claude Code v2.1.355
+▝▜██████▀  Opus 5.6 · Claude Ultra
+ ▝▝   ▝▝   /tmp/modeltest.wT4n/work
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky
+▎ actions and prompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+  1 more notice hidden (ctrl+o to expand)
+
+❯ /model
+  ⎿  Kept model as Opus 5.6
+
+❯ /model claude-opus-5-5
+  ⎿  Set model to Opus 5.5 and saved as your default for new sessions
+
+❯ /model
+  ⎿  Kept model as Opus 5.5
+
+❯ /model
+  ⎿  Set model to Opus 5.6 and saved as your default for new sessions
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+    1.  Default (recommended)  Opus 5.6 · For complex work and everyday tasks
+    2.  Opus 5.6 ✔             For complex work and everyday tasks
+    3.  Fable 5.2              For your toughest challenges
+    4.  Sonnet 5.6             Most efficient for simpler tasks
+    5.  Haiku 5.5              Fastest for quick answers
+  ❯ ▾   More models
+    6.  Opus 5.5               For complex work and everyday tasks
+    7.  Sonnet 5.5             Most efficient for simpler tasks
+    8.  Fable 5.1              For your toughest challenges
+    9.  Haiku 4.5              Fastest for quick answers
+    10. Sonnet 5               Most efficient for simpler tasks
+    11. Opus 5                 For complex work and everyday tasks
+    12. Fable 5                For your toughest challenges
+    13. Opus 4.8               For complex work and everyday tasks
+    14. Opus 4.7               For complex work and everyday tasks
+    15. Opus 4.6               For complex work and everyday tasks
+
+
+
+  ↑/↓ to navigate · enter to collapse · esc to cancel

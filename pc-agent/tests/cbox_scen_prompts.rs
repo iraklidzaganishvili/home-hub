@@ -43,16 +43,32 @@ fn classify(name: &str) -> prompts::Screen {
 }
 
 /// The real `/model` picker on pc (Claude Code 2.1.330): a menu card titled with the picker's
-/// heading (F8: not the description line above the options), its five numbered options.
+/// heading (F8: not the description line above the options), its five numbered options and the
+/// folded "More models" row.
 #[test]
 fn model_picker_is_a_menu_with_its_heading_as_title() {
     let (p, _) = parse_dialog(Some(&pane("model_picker.txt")), false).expect("picker");
     assert_eq!(p.kind, "menu");
     assert_eq!(p.title, "Select model");
     let keys: Vec<&str> = p.options.iter().map(|o| o.key.as_str()).collect();
-    assert_eq!(keys, ["1", "2", "3", "4", "5"]);
+    assert_eq!(keys, ["1", "2", "3", "4", "5", "Enter"]);
     assert!(p.options[4].selected);
+    assert_eq!((p.options[5].label.as_str(), p.options[5].keys.join(" ").as_str()), ("▸ More models", "Down Enter"));
+    assert!(p.session_only, "a pick must not change the default of new sessions");
     assert!(matches!(classify("model_picker.txt"), prompts::Screen::Dialog(..)));
+}
+
+/// The same list on 2.1.355: its top edge is a row of `▔`, so it is whole (not "clipped", which
+/// would refuse "More models"), with the older versions once that row is opened.
+#[test]
+fn model_picker_under_an_eighth_block_edge_is_whole() {
+    for (name, wanted, on) in [("model_picker_355.txt", ["6", "Enter"], 5), ("model_picker_355_more.txt", ["8", "9"], 5)] {
+        let (p, _) = parse_dialog(Some(&pane(name)), false).expect(name);
+        assert_eq!((p.kind.as_str(), p.title.as_str(), p.clipped, p.session_only), ("menu", "Select model", false, true), "{name}");
+        let keys: Vec<&str> = p.options.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys[keys.len() - 2..], wanted, "{name}");
+        assert_eq!(p.options.iter().position(|o| o.selected), Some(on), "{name}");
+    }
 }
 
 /// F3: a multi-line draft in Claude's input box (pc): the "ctrl+g to edit in Notepad" status row

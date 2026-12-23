@@ -1,7 +1,8 @@
 //! Claude Code hook sink and hook settings (port of the Python prototype's cbox/hook.py + hooks.py).
 //!
 //! `pc-agent.exe hook <event> <chat_id>` reads the hook payload JSON on stdin and appends one line to
-//! `%LOCALAPPDATA%\home-hub\cbox\<chat_id>\hooks.jsonl`. It prints nothing (SessionStart/UserPromptSubmit
+//! `<state_base>\home-hub\cbox\<chat_id>\hooks.jsonl` (`%LOCALAPPDATA%` on Windows, `$XDG_STATE_HOME` or
+//! `~/.local/state` elsewhere: [`super::registry::state_base`]). It prints nothing (SessionStart/UserPromptSubmit
 //! stdout would be injected into Claude's context), never touches the network and always exits 0.
 
 use serde_json::{Map, Value, json};
@@ -19,6 +20,27 @@ pub const HOOK_EVENTS: [&str; 7] = [
     "SubagentStop",
 ];
 pub const HOOK_TIMEOUT: u64 = 5;
+/// The global live-state hooks (`<exe> hook ev`, async; SessionEnd sync): every event the live
+/// engine (live.rs) folds. SessionStart rows come from the existing `hook register` entry.
+pub const LIVE_EVENTS: [&str; 13] = [
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionRequest",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "StopFailure",
+    "PreCompact",
+    "PostCompact",
+    "SessionEnd",
+];
+/// SessionEnd runs sync (an async hook may die with the exiting Claude): a short budget.
+pub const END_TIMEOUT: u64 = 2;
+/// `hook ev` reads this much stdin (a Write of a big file carries it in `tool_input`).
+const MAX_EV_STDIN: u64 = 32 << 20;
 const MAX_STDIN: u64 = 1 << 20;
 const MAX_READ: u64 = 1 << 20;
 const OPTIONAL: [&str; 4] = ["agent_id", "agent_type", "notification_type", "source"];
@@ -93,6 +115,167 @@ pub fn append(root: &Path, chat_id: &str, row: &Value) -> std::io::Result<()> {
     OpenOptions::new().create(true).append(true).open(path)?.write_all(&line)
 }
 
+/// The event-log row (live.rs [`super::live::Row`], `v:1`) for one hook payload, or None (no valid
+/// `session_id` or event name). Never the prompt, the tool output or the whole tool input: a
+/// redacted one-line `sum`, ids, and the few fields the engine folds.
+pub fn ev_row(payload: &Value, now: f64) -> Option<Value> {
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let sid = text("session_id").filter(|s| super::pidfile::valid_session_id(s))?;
+    let event = text("hook_event_name").filter(|e| valid_event(e))?;
+    let mut row = Map::new();
+    row.insert("v".into(), json!(1));
+    row.insert("ts".into(), json!(now));
+    row.insert("e".into(), json!(event));
+    row.insert("sid".into(), json!(sid));
+    let mut put = |key: &str, value: Value| {
+        row.insert(key.into(), value);
+    };
+    for (from, to, max) in [("prompt_id", "prompt_id", 80), ("agent_id", "agent", 80), ("agent_type", "agent_type", 80), ("permission_mode", "perm", 40)] {
+        if let Some(v) = text(from) {
+            put(to, json!(truncate(v, max)));
+        }
+    }
+    let short = |v: &str, max: usize| super::live::redact(&super::transcript::short(v, max));
+    match event {
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest" => {
+            let tool = text("tool_name").unwrap_or("tool");
+            put("tool", json!(truncate(tool, 80)));
+            if let Some(id) = text("tool_use_id") {
+                put("tuid", json!(truncate(id, 80)));
+            }
+            let input = payload.get("tool_input").unwrap_or(&Value::Null);
+            put("sum", json!(super::live::summarize(tool, input)));
+            if let Some(ms) = payload.get("duration_ms").and_then(Value::as_f64) {
+                put("dur_ms", json!(ms));
+            }
+            if event == "PostToolUseFailure" {
+                if let Some(e) = text("error") {
+                    put("err", json!(short(e, 120)));
+                }
+                put("intr", json!(payload.get("is_interrupt").and_then(Value::as_bool).unwrap_or(false)));
+            }
+            if event == "PreToolUse" && tool == "AskUserQuestion" {
+                let questions: Vec<Value> = input
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .take(4)
+                    .map(|q| {
+                        let options: Vec<Value> = q
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .take(8)
+                            .filter_map(|o| o.get("label").and_then(Value::as_str).or_else(|| o.as_str()))
+                            .map(|l| json!(short(l, 80)))
+                            .collect();
+                        json!({"question": short(q.get("question").and_then(Value::as_str).unwrap_or(""), 300), "options": options})
+                    })
+                    .collect();
+                if !questions.is_empty() {
+                    put("q", json!(questions));
+                }
+            }
+        }
+        "Notification" => {
+            if let Some(t) = text("notification_type") {
+                put("ntype", json!(truncate(t, 40)));
+            }
+            if let Some(m) = text("message") {
+                put("msg", json!(short(m, 200)));
+            }
+        }
+        "SessionStart" => {
+            if let Some(s) = text("source") {
+                put("src", json!(truncate(s, 40)));
+            }
+            let model = payload.get("model").and_then(|m| m.as_str().or_else(|| m.get("id").and_then(Value::as_str)));
+            if let Some(m) = model.filter(|m| !m.is_empty()) {
+                put("model", json!(truncate(m, 80)));
+            }
+            if let Some(p) = text("transcript_path") {
+                put("tp", json!(truncate(p, 400)));
+            }
+        }
+        "SessionEnd" => {
+            if let Some(r) = text("reason") {
+                put("reason", json!(truncate(r, 40)));
+            }
+        }
+        "StopFailure" => {
+            let err = ["error", "error_type", "reason"].iter().find_map(|k| text(*k)).unwrap_or("error");
+            put("err", json!(short(err, 120)));
+        }
+        "Stop" | "SubagentStop" => {
+            if let Some(tasks) = payload.get("background_tasks").and_then(Value::as_array) {
+                let bg: Vec<Value> = tasks
+                    .iter()
+                    .take(20)
+                    .filter_map(|t| {
+                        let id = t.get("id").and_then(Value::as_str)?;
+                        let kind = t.get("agent_type").or_else(|| t.get("type")).and_then(Value::as_str);
+                        Some(json!({"id": truncate(id, 80), "type": kind.map(|k| truncate(k, 40)),
+                                    "status": t.get("status").and_then(Value::as_str).map(|s| truncate(s, 20))}))
+                    })
+                    .collect();
+                put("bg", json!(bg));
+            }
+        }
+        "PreCompact" | "PostCompact" => {
+            if let Some(t) = text("trigger") {
+                put("trigger", json!(truncate(t, 20)));
+            }
+        }
+        "UserPromptSubmit" => {
+            if let Some(prompt) = text("prompt") {
+                put("prompt_sha", json!(prompt_digest(prompt)));
+                if prompt.trim_start().starts_with("<task-notification>") {
+                    put("system", json!(true));
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(Value::Object(row))
+}
+
+/// Append one row to `<dir>\<sid>.jsonl` (one write call: parallel hooks keep whole lines). A log
+/// over [`super::live::ROTATE_AT`] is first renamed to `<sid>.prev.jsonl` (a race is harmless).
+/// The dir is created private (tool summaries can be sensitive), by the hook, as the user.
+pub fn append_ev(dir: &Path, sid: &str, row: &Value) -> std::io::Result<()> {
+    let path = super::live::events_path(dir, sid).ok_or(std::io::ErrorKind::InvalidInput)?;
+    super::registry::create_private_dir(dir)?;
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > super::live::ROTATE_AT)
+        && let Some(prev) = super::live::prev_path(dir, sid)
+    {
+        let _ = std::fs::rename(&path, prev);
+    }
+    let mut line = serde_json::to_vec(row)?;
+    line.push(b'\n');
+    OpenOptions::new().create(true).append(true).open(path)?.write_all(&line)
+}
+
+/// The body of `hook ev` for one payload: a row in `dir`, or nothing. Never fails.
+pub fn ev_write(dir: &Path, raw: &[u8], now: f64) {
+    let Ok(payload) = serde_json::from_slice::<Value>(raw) else { return };
+    let Some(row) = ev_row(&payload, now) else { return };
+    if let Some(sid) = row["sid"].as_str() {
+        let _ = append_ev(dir, sid, &row);
+    }
+}
+
+/// `hook ev` (and the SessionStart `register` hook): append the payload's row to the events dir.
+/// Silent, never a panic message, always exit 0.
+fn ev_main(raw: &[u8]) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(dir) = super::live::events_dir() {
+            ev_write(&dir, raw, now());
+        }
+    });
+}
+
 fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -131,7 +314,8 @@ pub fn valid_launch(id: &str) -> bool {
 /// Set by the session manager on every claude it starts, so hooks land where that manager reads.
 pub const ROOT_ENV: &str = "HOME_HUB_CBOX_ROOT";
 
-/// `$HOME_HUB_CBOX_ROOT` when it is an absolute path, else `%LOCALAPPDATA%\home-hub\cbox`.
+/// `$HOME_HUB_CBOX_ROOT` when it is an absolute path, else `<state_base>\home-hub\cbox`
+/// ([`super::registry::state_base`]).
 pub fn root_from(env_root: Option<std::ffi::OsString>, local: Option<std::ffi::OsString>) -> Option<PathBuf> {
     env_root
         .map(PathBuf::from)
@@ -143,11 +327,23 @@ pub fn root_from(env_root: Option<std::ffi::OsString>, local: Option<std::ffi::O
 /// (the global SessionStart hook for every Claude chat). A SessionStart also writes the session's
 /// hook record (registry.rs) and prints the context line that tells Claude pc-agent messages are the user's.
 pub fn main_from_env(args: &[String]) {
+    if matches!(args, [v] if v == "ev") {
+        // The live-state hook: async, on every tool call of every Claude. No output at all (a
+        // panic message would be one), exit 0.
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut raw = Vec::new();
+        let _ = std::io::stdin().lock().take(MAX_EV_STDIN).read_to_end(&mut raw);
+        ev_main(&raw);
+        return;
+    }
     let mut raw = Vec::new();
     let _ = std::io::stdin().lock().take(MAX_STDIN).read_to_end(&mut raw);
     let launch = std::env::var(LAUNCH_ENV).ok().filter(|l| valid_launch(l));
     let session_start = match args {
         [r] if r == "register" => {
+            // Every Claude's SessionStart row for the live engine (phone chats too: this global
+            // hook runs in them as well; their `hook SessionStart <chat>` writes none).
+            ev_main(&raw);
             // A phone chat runs this global hook too; its own `hook SessionStart <chat>` writes the
             // record with the chat id, so this one must not race it with a record without one. Only
             // a Claude pc-agent started counts: a claude started from inside a phone chat's shell
@@ -156,7 +352,7 @@ pub fn main_from_env(args: &[String]) {
             (!phone_chat).then_some(None)
         }
         [event, chat_id] => {
-            if let Some(root) = root_from(std::env::var_os(ROOT_ENV), std::env::var_os("LOCALAPPDATA")) {
+            if let Some(root) = root_from(std::env::var_os(ROOT_ENV), super::registry::state_base()) {
                 run(&root, args, &mut &raw[..], launch.as_deref());
             }
             (event == "SessionStart" && valid_chat_id(chat_id)).then(|| Some(chat_id.as_str()))
@@ -289,7 +485,30 @@ pub fn hook_record(
         chat_id: chat_id.map(str::to_owned),
         source: text("source"),
         at: now,
+        tmux_pane: set("TMUX_PANE").as_deref().and_then(tmux_pane_id),
+        tmux_server: set("TMUX").as_deref().and_then(tmux_server_pid),
     })
+}
+
+/// `TMUX_PANE` = `%N` -> N. Anything else (no `%`, a sign, spaces, overflow) is None, never a guess.
+pub fn tmux_pane_id(v: &str) -> Option<u64> {
+    let digits = v.strip_prefix('%')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// `TMUX` = `<socket path>,<server pid>,<session id>` (tmux writes `"%s,%ld,%d"`): the server pid.
+/// Split from the right, so a comma in the socket path can't shift the fields. Malformed = None.
+pub fn tmux_server_pid(v: &str) -> Option<u32> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut it = v.rsplitn(3, ',');
+    let (session, pid, socket) = (it.next()?, it.next()?, it.next()?);
+    if socket.is_empty() || !digits(session) || !digits(pid) {
+        return None;
+    }
+    pid.parse().ok().filter(|&p| p != 0)
 }
 
 /// The global hook's command line.
@@ -301,16 +520,66 @@ fn is_register_command(cmd: &str) -> bool {
     cmd.trim_end().ends_with(" hook register") && cmd.to_ascii_lowercase().contains("pc-agent")
 }
 
+/// The global live-state hooks' command line.
+pub fn ev_command(exe: &Path) -> String {
+    format!("{} hook ev", bash_quote(&exe.to_string_lossy()))
+}
+
+fn is_ev_command(cmd: &str) -> bool {
+    cmd.trim_end().ends_with(" hook ev") && cmd.to_ascii_lowercase().contains("pc-agent")
+}
+
+fn is_ours(cmd: &str) -> bool {
+    is_register_command(cmd) || is_ev_command(cmd)
+}
+
+/// A new `hook ev` entry for `event`: async with a 5 s budget; SessionEnd sync, 2 s.
+fn ev_entry(event: &str, command: &str) -> Value {
+    if event == "SessionEnd" {
+        json!({"type": "command", "command": command, "timeout": END_TIMEOUT})
+    } else {
+        json!({"type": "command", "command": command, "timeout": HOOK_TIMEOUT, "async": true})
+    }
+}
+
 fn invalid(what: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned())
 }
 
-/// Merge the global SessionStart hook (`<exe> hook register`) into one Claude `settings.json`,
-/// keeping every other key and hook. Idempotent: Ok(false) = already there, file untouched. An
-/// existing register hook with another exe path is repointed in place, never duplicated. A file that
-/// is not a JSON object is refused, not rewritten.
+/// Make `hooks[event]` hold our entry (matched by `ours`): an existing one with another command is
+/// repointed in place (its other fields kept), none = a new group with `entry`. True = changed.
+fn ensure_hook(hooks: &mut Map<String, Value>, event: &str, ours: fn(&str) -> bool, entry: Value) -> std::io::Result<bool> {
+    let command = entry["command"].clone();
+    let list = hooks.entry(event).or_insert_with(|| json!([]));
+    let list = list.as_array_mut().ok_or_else(|| invalid(&format!("hooks.{event} is not a list")))?;
+    let (mut found, mut changed) = (false, false);
+    for inner in list.iter_mut().filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut)) {
+        for hook in inner.iter_mut() {
+            let Some(cmd) = hook.get("command").and_then(Value::as_str) else { continue };
+            if ours(cmd) {
+                found = true;
+                if hook["command"] != command {
+                    hook["command"] = command.clone();
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !found {
+        list.push(json!({"hooks": [entry]}));
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Merge the global hooks into one Claude `settings.json`: the SessionStart `<exe> hook register`
+/// entry plus one `<exe> hook ev` entry per [`LIVE_EVENTS`] event, keeping every other key and
+/// hook. Idempotent: Ok(false) = all there, file untouched. An entry of ours with another exe path
+/// is repointed in place, never duplicated. A file that is not a JSON object is refused, not
+/// rewritten. The first write keeps a copy of the file as it was (`settings.json.pre-live`).
 pub fn merge_global_hook(settings: &Path, exe: &Path) -> std::io::Result<bool> {
     let command = register_command(exe);
+    let ev = ev_command(exe);
     // Write through a symlinked settings.json to its target instead of replacing the link.
     let target = std::fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
     let mut root: Value = match std::fs::read(&target) {
@@ -322,27 +591,23 @@ pub fn merge_global_hook(settings: &Path, exe: &Path) -> std::io::Result<bool> {
     let obj = root.as_object_mut().ok_or_else(|| invalid("settings.json is not an object"))?;
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().ok_or_else(|| invalid("hooks is not an object"))?;
-    let list = hooks.entry("SessionStart").or_insert_with(|| json!([]));
-    let list = list.as_array_mut().ok_or_else(|| invalid("hooks.SessionStart is not a list"))?;
-    let (mut found, mut changed) = (false, false);
-    for inner in list.iter_mut().filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut)) {
-        for hook in inner.iter_mut() {
-            let Some(cmd) = hook.get("command").and_then(Value::as_str) else { continue };
-            if is_register_command(cmd) {
-                found = true;
-                if cmd != command {
-                    hook["command"] = json!(command);
-                    changed = true;
-                }
-            }
-        }
-    }
-    if !found {
-        list.push(json!({"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}));
-        changed = true;
+    let mut changed = ensure_hook(
+        hooks,
+        "SessionStart",
+        is_register_command,
+        json!({"type": "command", "command": command, "timeout": HOOK_TIMEOUT}),
+    )?;
+    for event in LIVE_EVENTS {
+        changed |= ensure_hook(hooks, event, is_ev_command, ev_entry(event, &ev))?;
     }
     if changed {
         let dir = target.parent().ok_or_else(|| invalid("settings path has no dir"))?;
+        if let Some(name) = target.file_name() {
+            let backup = dir.join(format!("{}.pre-live", name.to_string_lossy()));
+            if target.is_file() && !backup.exists() {
+                let _ = std::fs::copy(&target, &backup);
+            }
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let mut text = serde_json::to_vec_pretty(&root)?;
         text.push(b'\n');
@@ -390,9 +655,9 @@ fn settings_files(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Remove only our `hook register` entries from `hooks.SessionStart` of one settings file (a group
-/// left empty by it goes too, and the SessionStart list if it is then empty). Every other key and
-/// hook is kept. Ok(false) = none there (a missing file included), file untouched.
+/// Remove only our entries (`hook register`, `hook ev`) from every event list of one settings file
+/// (a group left empty by it goes too, and a list we emptied). Every other key and hook is kept.
+/// Ok(false) = none there (a missing file included), file untouched.
 pub fn remove_global_hook(settings: &Path) -> std::io::Result<bool> {
     let target = std::fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
     let mut root: Value = match std::fs::read(&target) {
@@ -404,24 +669,32 @@ pub fn remove_global_hook(settings: &Path) -> std::io::Result<bool> {
     let obj = root.as_object_mut().ok_or_else(|| invalid("settings.json is not an object"))?;
     let Some(hooks) = obj.get_mut("hooks") else { return Ok(false) };
     let hooks = hooks.as_object_mut().ok_or_else(|| invalid("hooks is not an object"))?;
-    let Some(list) = hooks.get_mut("SessionStart") else { return Ok(false) };
-    let list = list.as_array_mut().ok_or_else(|| invalid("hooks.SessionStart is not a list"))?;
     let mut changed = false;
-    list.retain_mut(|group| {
-        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
-        let before = inner.len();
-        inner.retain(|h| !h.get("command").and_then(Value::as_str).is_some_and(is_register_command));
-        if inner.len() == before {
-            return true;
+    let mut emptied = Vec::new();
+    for (event, list) in hooks.iter_mut() {
+        // Only lists are ours to touch; anything else is left as it is.
+        let Some(list) = list.as_array_mut() else { continue };
+        let mut touched = false;
+        list.retain_mut(|group| {
+            let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+            let before = inner.len();
+            inner.retain(|h| !h.get("command").and_then(Value::as_str).is_some_and(is_ours));
+            if inner.len() == before {
+                return true;
+            }
+            touched = true;
+            !inner.is_empty()
+        });
+        if touched && list.is_empty() {
+            emptied.push(event.clone());
         }
-        changed = true;
-        !inner.is_empty()
-    });
+        changed |= touched;
+    }
     if !changed {
         return Ok(false);
     }
-    if list.is_empty() {
-        hooks.remove("SessionStart");
+    for event in emptied {
+        hooks.remove(&event);
     }
     let dir = target.parent().ok_or_else(|| invalid("settings path has no dir"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -476,7 +749,7 @@ pub fn install_main(install: bool) -> i32 {
 
 /// Where a CLI verb's lines go: stdout when it is redirected, else the calling console (pc-agent
 /// is a GUI-subsystem exe and has none of its own).
-fn cli_out() -> Box<dyn Write> {
+pub(crate) fn cli_out() -> Box<dyn Write> {
     #[cfg(windows)]
     {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
@@ -698,7 +971,8 @@ mod tests {
         for bytes in &before {
             let s: Value = serde_json::from_slice(bytes).unwrap();
             assert_eq!(s["model"], "opus");
-            assert_eq!(s["hooks"]["PreToolUse"], own["hooks"]["PreToolUse"]);
+            assert_eq!(s["hooks"]["PreToolUse"][0], own["hooks"]["PreToolUse"][0]);
+            assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 2, "the user's guard, then ours");
             let start = s["hooks"]["SessionStart"].as_array().unwrap();
             assert_eq!(start.len(), 2);
             assert_eq!(start[0], own["hooks"]["SessionStart"][0]);
@@ -748,11 +1022,11 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         assert!(matches!(uninstall_global_hook(home.path())[0].1, Ok(false)));
         assert_eq!(std::fs::read(&file).unwrap(), bytes, "second run rewrote the file");
-        // A group holding only our hook goes with it; an emptied SessionStart list too.
-        std::fs::write(&file, json!({"hooks": {"Stop": []}}).to_string()).unwrap();
+        // A group holding only our hook goes with it; a list we emptied too, one we never touched stays.
+        std::fs::write(&file, json!({"hooks": {"Foo": [], "Bar": 3}}).to_string()).unwrap();
         assert!(merge_global_hook(&file, exe).unwrap());
         assert!(remove_global_hook(&file).unwrap());
-        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(), json!({"hooks": {"Stop": []}}));
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(), json!({"hooks": {"Foo": [], "Bar": 3}}));
         // Not JSON: an error line and exit 1; the file is untouched.
         std::fs::write(&file, b"{oops").unwrap();
         let mut out = Vec::new();
@@ -792,6 +1066,36 @@ mod tests {
         assert_eq!(mux_ancestor(30, &t), None, "not in the mux");
     }
 
+    // On Linux the record's tmux pane is where keys may later go: it must be exactly `TMUX_PANE`'s
+    // number with the hook's real claude ancestor, and anything malformed names no pane at all.
+    #[test]
+    fn the_record_names_the_tmux_pane_only_from_a_well_formed_tmux_pane() {
+        // tmux server -> zsh (pane_pid) -> claude -> sh -> pc-agent hook
+        let t = T(vec![(100, 1, "tmux: server", 5), (200, 100, "zsh", 10), (300, 200, "claude", 20),
+                       (400, 300, "sh", 30), (401, 400, "pc-agent", 31)]);
+        let payload = json!({"session_id": "s-1", "cwd": "/home/x"});
+        let with = |pane: &'static str, tmux: &'static str| {
+            move |k: &str| match k {
+                "TMUX_PANE" => Some(pane.to_string()),
+                "TMUX" => Some(tmux.to_string()),
+                _ => None,
+            }
+        };
+        let r = hook_record(&with("%7", "/tmp/tmux-1000/default,100,0"), &payload, &t, 401, None, 1.0).unwrap();
+        assert_eq!((r.pid, r.proc_start, r.tmux_pane, r.tmux_server, r.pane), (300, Some(20), Some(7), Some(100), None));
+        for bad in ["7", "%", "%7a", "%+7", "% 7", " %7", "%-1", "%%7", "%99999999999999999999999"] {
+            let r = hook_record(&with(bad, "/tmp/tmux-1000/default,100,0"), &payload, &t, 401, None, 1.0).unwrap();
+            assert_eq!((r.pid, r.tmux_pane), (300, None), "TMUX_PANE={bad:?}");
+        }
+        // A comma in the socket path doesn't shift the pid field; malformed TMUX gives no server.
+        assert_eq!(tmux_server_pid("/tmp/a,b/default,100,3"), Some(100));
+        for bad in ["/tmp/x", "/tmp/x,100", ",100,0", "/tmp/x,abc,0", "/tmp/x,100,", "/tmp/x,0,0", "/tmp/x,+100,0"] {
+            assert_eq!(tmux_server_pid(bad), None, "TMUX={bad:?}");
+        }
+        let r = hook_record(&|_: &str| None, &payload, &t, 401, None, 1.0).unwrap();
+        assert_eq!((r.tmux_pane, r.tmux_server), (None, None), "not in tmux");
+    }
+
     // E2E 11-23: a claude the user starts from a phone chat's shell inherits HOME_HUB_CBOX_LAUNCH; it must
     // still get its record (else every message to it is typed). Only pc-agent's own launch skips.
     #[test]
@@ -816,5 +1120,121 @@ mod tests {
         let cmd = s["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(cmd, r"'C:/Program Files/it'\''s/a.exe' hook Stop id");
         assert!(hook_settings(Path::new("x"), "../a").is_none());
+    }
+
+    // The live hooks go into the user's global settings: one async `hook ev` per live event (SessionEnd
+    // sync), added once, repointed with the exe, removed by uninstall with nothing of his touched.
+    #[test]
+    fn live_hooks_install_once_async_and_uninstall_cleanly() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new(r"C:\Users\x\AppData\Local\home-hub\pc-agent.exe");
+        let own = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node 'C:/a/stop.mjs'"}]}],
+                                   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "node 'C:/a/guard.mjs'"}]}]},
+                         "env": {"A": "1"}});
+        std::fs::create_dir_all(home.path().join(".claude-2")).unwrap();
+        let file = home.path().join(".claude-2").join("settings.json");
+        std::fs::write(&file, own.to_string()).unwrap();
+        assert!(matches!(install_global_hook(home.path(), exe)[0].1, Ok(true)));
+        let backup = home.path().join(".claude-2").join("settings.json.pre-live");
+        assert_eq!(std::fs::read(&backup).unwrap(), own.to_string().as_bytes(), "the file as it was");
+        let s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(s["env"], own["env"]);
+        let cmd = "C:/Users/x/AppData/Local/home-hub/pc-agent.exe hook ev";
+        for event in LIVE_EVENTS {
+            let ours: Vec<&Value> = s["hooks"][event].as_array().unwrap().iter()
+                .flat_map(|g| g["hooks"].as_array().unwrap().iter())
+                .filter(|h| h["command"] == cmd).collect();
+            assert_eq!(ours.len(), 1, "{event}");
+            if event == "SessionEnd" {
+                assert_eq!(ours[0], &json!({"type": "command", "command": cmd, "timeout": END_TIMEOUT}));
+            } else {
+                assert_eq!(ours[0], &json!({"type": "command", "command": cmd, "timeout": 5, "async": true}), "{event}");
+            }
+        }
+        assert_eq!(s["hooks"]["Stop"][0], own["hooks"]["Stop"][0]);
+        assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 1, "register only, no ev on SessionStart");
+        // Idempotent; a moved exe repoints every entry in place; the backup is never overwritten.
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(!merge_global_hook(&file, exe).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(merge_global_hook(&file, Path::new(r"D:\n\pc-agent.exe")).unwrap());
+        let s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(s["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(s["hooks"]["PreToolUse"][1]["hooks"][0]["command"], "D:/n/pc-agent.exe hook ev");
+        assert_eq!(std::fs::read(&backup).unwrap(), own.to_string().as_bytes());
+        // Uninstall: back to his own hooks exactly.
+        assert!(matches!(uninstall_global_hook(home.path())[0].1, Ok(true)));
+        let s: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(s, own);
+    }
+
+    fn payload(event: &str, extra: Value) -> Value {
+        let mut p = json!({"session_id": "51f0c0f1-268f-4d9f-a695-31aceb1bdb05", "transcript_path": "C:\\t.jsonl", "cwd": "C:\\w",
+                           "hook_event_name": event, "prompt_id": "p1", "permission_mode": "bypassPermissions"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    }
+
+    #[test]
+    fn ev_rows_keep_no_prompt_no_output_and_a_redacted_summary() {
+        let r = ev_row(&payload("UserPromptSubmit", json!({"prompt": "my secret plan"})), 5.0).unwrap();
+        assert!(!r.to_string().contains("secret plan"));
+        assert_eq!(r["prompt_sha"], json!(prompt_digest("my secret plan")));
+        assert!(r.get("system").is_none());
+        let r = ev_row(&payload("UserPromptSubmit", json!({"prompt": "\n<task-notification>\n<task-id>a</task-id>"})), 5.0).unwrap();
+        assert_eq!(r["system"], true);
+        let r = ev_row(&payload("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "toolu_1", "duration_ms": 10647,
+            "tool_input": {"command": "curl -H 'Authorization: Bearer abc123' x"}, "tool_response": {"stdout": "PRIVATE OUTPUT"}})), 5.0).unwrap();
+        let text = r.to_string();
+        assert!(!text.contains("PRIVATE OUTPUT") && !text.contains("abc123"), "{text}");
+        assert_eq!((r["e"].as_str(), r["tool"].as_str(), r["tuid"].as_str(), r["dur_ms"].as_f64()), (Some("PostToolUse"), Some("Bash"), Some("toolu_1"), Some(10647.0)));
+        assert_eq!((r["v"].as_i64(), r["ts"].as_f64(), r["perm"].as_str()), (Some(1), Some(5.0), Some("bypassPermissions")));
+        let r = ev_row(&payload("PostToolUseFailure", json!({"tool_name": "Bash", "tool_use_id": "t", "error": "Exit code 1", "is_interrupt": true})), 1.0).unwrap();
+        assert_eq!((r["intr"].as_bool(), r["err"].as_str()), (Some(true), Some("Exit code 1")));
+        let r = ev_row(&payload("PreToolUse", json!({"tool_name": "AskUserQuestion", "tool_use_id": "q",
+            "tool_input": {"questions": [{"question": "Which?", "options": [{"label": "A", "description": "x"}, {"label": "B"}]}]}})), 1.0).unwrap();
+        assert_eq!(r["q"], json!([{"question": "Which?", "options": ["A", "B"]}]));
+        let r = ev_row(&payload("Stop", json!({"background_tasks": [{"id": "a7", "type": "subagent", "status": "running", "agent_type": "general-purpose"}],
+            "last_assistant_message": "PRIVATE"})), 1.0).unwrap();
+        assert_eq!(r["bg"], json!([{"id": "a7", "type": "general-purpose", "status": "running"}]));
+        assert!(!r.to_string().contains("PRIVATE"));
+        let r = ev_row(&payload("SubagentStart", json!({"agent_id": "a7", "agent_type": "Explore"})), 1.0).unwrap();
+        assert_eq!((r["agent"].as_str(), r["agent_type"].as_str()), (Some("a7"), Some("Explore")));
+        let r = ev_row(&payload("SessionStart", json!({"source": "compact", "model": "claude-haiku-5-5"})), 1.0).unwrap();
+        assert_eq!((r["src"].as_str(), r["model"].as_str(), r["tp"].as_str()), (Some("compact"), Some("claude-haiku-5-5"), Some("C:\\t.jsonl")));
+        let r = ev_row(&payload("StopFailure", json!({"error": "rate_limit"})), 1.0).unwrap();
+        assert_eq!(r["err"], "rate_limit");
+    }
+
+    // `hook ev` runs on every tool call of every Claude: garbage in = nothing written, no panic.
+    #[test]
+    fn ev_write_ignores_garbage_and_writes_one_line_per_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events");
+        let big = format!("{{\"session_id\":\"s1\",\"hook_event_name\":\"PreToolUse\",\"tool_input\":{{\"content\":\"{}\"}}", "x".repeat(3 << 20));
+        for raw in [&b""[..], b"not json", b"[1,2]", b"\xff\xfe\x00", b"{}", b"{\"session_id\":\"../evil\",\"hook_event_name\":\"Stop\"}",
+                    b"{\"session_id\":\"s1\",\"hook_event_name\":\"Bad Event\"}", b"{\"session_id\":\"s1\"}", b"{\"session_id\":7,\"hook_event_name\":\"Stop\"}",
+                    big.as_bytes()] {
+            ev_write(&events, raw, 1.0);
+        }
+        assert!(!events.exists(), "nothing written for garbage");
+        assert!(ev_row(&json!({"session_id": "s1", "hook_event_name": "Stop"}), f64::NAN).is_some());
+        ev_write(&events, br#"{"session_id":"s1","hook_event_name":"Stop"}"#, 2.0);
+        ev_write(&events, br#"{"session_id":"s1","hook_event_name":"SessionEnd","reason":"other"}"#, 3.0);
+        let text = std::fs::read_to_string(events.join("s1.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()));
+        assert!(!dir.path().join("evil.jsonl").exists());
+    }
+
+    #[test]
+    fn append_ev_rotates_a_big_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, vec![b'\n'; super::super::live::ROTATE_AT as usize + 1]).unwrap();
+        append_ev(dir.path(), "s1", &json!({"e": "Stop"})).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"e\":\"Stop\"}\n");
+        assert!(dir.path().join("s1.prev.jsonl").metadata().unwrap().len() > super::super::live::ROTATE_AT);
+        assert!(append_ev(dir.path(), "a/b", &json!({})).is_err());
     }
 }

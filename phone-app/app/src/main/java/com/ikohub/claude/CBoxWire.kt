@@ -65,6 +65,9 @@ internal data class CBoxPrompt(
     val clipped: Boolean = false,
     /** 1.9.0 pc-agent: the whole dialog when [clipped] (optional; absent on 1.8.2). */
     val fullBody: List<String> = emptyList(),
+    /** Claude's model list where the PC makes a pick count for this chat only (absent on an older pc-agent, whose
+     *  pick also becomes the default of new chats). */
+    val sessionOnly: Boolean = false,
 ) {
     enum class Kind(val wire: String) {
         Permission("permission"), Question("question"), Menu("menu"), Trust("trust"), Unknown("unknown");
@@ -102,10 +105,16 @@ internal data class CBoxSession(
     val source: CBoxSource = CBoxSource.Phone,
     /** 1.9.0, computer sessions: whether the PC tab could be matched (read_only = readable, can't type). */
     val attach: CBoxAttach = CBoxAttach.Ok,
+    /** pc-live agent: the hook-driven live state (state-design.md C1); null = an older agent or the engine is off. */
+    val live: CBoxLive? = null,
+    /** 1.23.0, computer sessions: the PC can close this chat's tab (absent = an older agent, Windows, or not in tmux). */
+    val canEnd: Boolean = false,
+    /** 1.23.0, computer sessions: the colour of its kitty tab on the PC, `0xFFrrggbb` (null = none). */
+    val tabColor: Long? = null,
 ) {
     val isArchived get() = state == CBoxState.Archived
 
-    /** A Claude chat that was already running on the PC: no End / Rename / raw screen; Show on PC brings up its tab (1.9.4). */
+    /** A Claude chat that was already running on the PC: no Rename / raw screen; Show on PC brings up its tab (1.9.4), End chat closes it when [canEnd] (1.23.0). */
     val isComputer get() = source == CBoxSource.Computer
 
     /** A computer session that ended on the PC (gone → `stopped`): never listed, never in History (feedback: running now only). */
@@ -115,7 +124,7 @@ internal data class CBoxSession(
     val attachReadOnly get() = isComputer && attach == CBoxAttach.ReadOnly
 
     /** reference app `historyTime`: History sorts by the later of last activity and the archive time. */
-    val historyTime get() = maxOf(lastActive, archivedAt ?: 0.0)
+    val historyTime get() = maxOf(lastMessageAt, archivedAt ?: 0.0)
 
     /** A stop that failed on the PC: offer "Retry close". */
     val canRetryClose get() = state == CBoxState.Closing && !closeError.isNullOrBlank()
@@ -130,6 +139,49 @@ internal data class CBoxSession(
         val last = cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
         return last.ifBlank { "Claude" }
     }
+}
+
+/**
+ * `live` (pc-agent live engine, state-design.md C / C1 "As built"): what Claude is doing now, folded from Claude
+ * Code's hooks (or, with [fromPidFile], from its pid file only: phase + context, nothing else). Times are the PC's
+ * clock (unix seconds); the app ticks them locally with the store's skew.
+ */
+internal data class CBoxLive(
+    val phase: Phase = Phase.Unknown,
+    /** thinking|tool|agent|compacting|question|plan|permission|elicitation|dialog|background|interrupted|error, or null. */
+    val detail: String? = null,
+    val since: Double? = null,
+    /** "hooks" | "pidfile" (anything else reads as hooks-less: the old rules). */
+    val source: String = "hooks",
+    val turnStartedAt: Double? = null,
+    /** The turn was started by Claude Code itself (a background task finishing), not by a prompt. */
+    val turnSystem: Boolean = false,
+    val tool: Tool? = null,
+    val toolsRunning: Int = 0,
+    val agents: List<Agent> = emptyList(),
+    val agentsRunning: Int = 0,
+    /** Background shells / monitors / MCP tasks (pc-agent `tasks`, newest first, at most 5; `tasks_running` counts all). */
+    val tasks: List<Agent> = emptyList(),
+    val tasksRunning: Int = 0,
+    val wait: Wait? = null,
+    /** StopFailure kind (`rate_limit`, …) until the next prompt. */
+    val error: String? = null,
+    /** Context use in percent of the window; null = unknown. */
+    val contextPct: Int? = null,
+    val updatedAt: Double? = null,
+) {
+    enum class Phase(val wire: String) {
+        Starting("starting"), Working("working"), Waiting("waiting"), Idle("idle"), Stopped("stopped"), Unknown("unknown");
+        companion object { fun of(raw: String?) = entries.firstOrNull { it.wire == raw?.trim()?.lowercase() } ?: Unknown }
+    }
+    data class Tool(val name: String, val summary: String, val startedAt: Double?)
+    data class Agent(val id: String, val type: String, val startedAt: Double?, val tool: Tool?)
+    data class Question(val question: String, val options: List<String>)
+    /** kind: question|plan|permission|elicitation (dialog = a picker the pid file showed). */
+    data class Wait(val kind: String, val since: Double?, val questions: List<Question>)
+
+    /** Only the pid file is known (no hooks for this chat yet): turn / tool / wait / agents are empty by design. */
+    val fromPidFile get() = source == "pidfile"
 }
 
 /** Wire `source` (1.9.0): `"phone"` | `"computer"`; absent or unknown ⇒ [Phone] (a 1.8.2 PC sends none). */
@@ -149,12 +201,28 @@ internal enum class CBoxAttach {
 
 /**
  * The sessions screen's two sections: (phone sessions, computer sessions). Computer sessions are running ones only
- * (an ended PC chat is never listed). Each section: "needs you" first, then the most recent activity.
+ * (an ended PC chat is never listed). 12-06 (the user): each section in the order the chats were opened, oldest first, so a
+ * row never moves because a chat started, stopped or answered; the dot and the "needs you" pill say the state.
  */
 internal fun cboxSplitSessions(sessions: List<CBoxSession>): Pair<List<CBoxSession>, List<CBoxSession>> =
     sessions.filterNot { it.isEndedComputer }
-        .sortedWith(compareByDescending<CBoxSession> { it.state == CBoxState.Waiting }.thenByDescending { it.lastActive }.thenBy { it.id })
+        .sortedWith(compareBy<CBoxSession> { it.created }.thenBy { it.id })
         .partition { !it.isComputer }
+
+/**
+ * 12-03: the chats list's order while it stays open (the user swipes rows now; a row must not jump under his finger because
+ * a chat started or stopped working). [held] = the ids in the order shown so far, null = the list just opened (or came
+ * back); [sorted] = the ids in [cboxSplitSessions]' order now. The same chats keep [held]'s order; a chat that left
+ * drops out in place (so a second swipe lands on the row the user sees); a new chat, or one Undo brought back, re-sorts the
+ * whole list. The result always holds exactly [sorted]'s ids, once each: the frozen order never hides or doubles a chat.
+ */
+internal fun cboxHeldOrder(held: List<String>?, sorted: List<String>): List<String> {
+    if (held == null) return sorted
+    val shown = held.toSet()
+    if (sorted.any { it !in shown }) return sorted
+    val now = sorted.toSet()
+    return held.filter { it in now }.distinct()
+}
 
 internal data class CBoxFile(val id: String, val name: String, val mime: String = "", val size: Long = 0, val kind: String = "")
 
@@ -182,6 +250,12 @@ internal data class CBoxMessage(
     /** 1.9.2 (additive, optional): Claude's separate transcript text entries of this reply, in order, when there are
      *  2+; `text` is them joined with a blank line. Absent (older agent) or not matching `text` ⇒ one block. */
     val parts: List<String> = emptyList(),
+    /** pc-transcript agent (additive): the reply in the order Claude Code wrote it (text / tool / thinking / markers).
+     *  Present ⇒ drawn instead of `parts` + `activity`; empty (older agent) ⇒ the R1 flat rendering. `text` stays the
+     *  canonical whole reply (Copy / Share). */
+    val blocks: List<CBoxBlock> = emptyList(),
+    /** How long the finished turn took (Claude Code's `turn_duration`), seconds; null while streaming / older agent. */
+    val workedSecs: Long? = null,
 ) {
     enum class Role { User, Assistant }
     enum class Delivery(val wire: String) {
@@ -200,6 +274,62 @@ internal data class CBoxMessage(
 
     companion object { const val LOCAL_PREFIX = "local-" }
 }
+
+/** One entry of an assistant message's `blocks` (pc-agent `blocks_wire`, blocks-contract.md). */
+internal sealed interface CBoxBlock {
+    /** Markdown, one of Claude's text entries. */
+    data class Text(val text: String) : CBoxBlock
+    /** One tool call in place. [id] = `tool_use_id` (key of the lazy route and of the row's open / closed state). */
+    data class Tool(
+        val id: String,
+        val name: String,
+        val label: String,
+        val summary: String,
+        val desc: String? = null,
+        val status: ToolStatus = ToolStatus.Ok,
+        val errorLine: String? = null,
+        val note: String? = null,
+        val preview: List<String> = emptyList(),
+        val outputLines: Int? = null,
+        val diff: CBoxDiff? = null,
+    ) : CBoxBlock
+    /** Claude thought here, about [secs] seconds (null = not timed). Its text is never sent. */
+    data class Thinking(val secs: Int?) : CBoxBlock
+    /** A non-tool activity line, same string as in `activity` (`⌘ /model sonnet`, `💻 git status`). */
+    data class Note(val text: String) : CBoxBlock
+    /** "Conversation compacted (258k tokens)". */
+    data class Compacted(val tokens: Long?, val trigger: String?) : CBoxBlock
+    /** Claude Code's "while you were away" recap. */
+    data class Recap(val text: String) : CBoxBlock
+    /** [tools] older tool rows the PC folded away to keep the message small. */
+    data class Elided(val tools: Int) : CBoxBlock
+
+    enum class ToolStatus(val wire: String) {
+        Running("running"), Ok("ok"), Error("error"), Stopped("stopped");
+        /** An unknown status reads as done (never as running on old news). */
+        companion object { fun of(raw: String?) = entries.firstOrNull { it.wire == raw } ?: Ok }
+    }
+}
+
+/** An Edit / Write patch: hunks of Claude Code's ` `/`-`/`+` lines, [truncated] when the PC cut lines. */
+internal data class CBoxDiff(val added: Int = 0, val removed: Int = 0, val hunks: List<CBoxHunk> = emptyList(), val truncated: Boolean = false)
+internal data class CBoxHunk(val oldStart: Int, val newStart: Int, val lines: List<String>)
+
+/** The lazy route's one tool call in full ([CBoxService.tool]). */
+internal data class CBoxToolDetail(
+    val id: String,
+    val label: String = "",
+    val summary: String = "",
+    /** ok | error | pending. */
+    val status: String = "",
+    val output: String = "",
+    val outputTruncated: Boolean = false,
+    val outputLines: Int? = null,
+    val images: Int = 0,
+    val diff: CBoxDiff? = null,
+    /** The call's input, pretty JSON (or the PC's cut text when it was big). */
+    val input: String = "",
+)
 
 /** `Node`: one sub-agent in the session's tree (pc has Claude agents only; codex/agy kept for parity). */
 internal data class CBoxNode(
@@ -272,6 +402,8 @@ internal sealed interface CBoxEvent {
     /** [epoch] orders it against REST snapshots and other events of the session (a stale one is dropped). */
     data class Status(
         val sessionId: String, val state: CBoxState, val activity: String?, val prompt: CBoxPrompt?, val epoch: Long? = null,
+        /** pc-live agent: a live-only change arrives as a status event carrying `live` (null = older agent). */
+        val live: CBoxLive? = null,
     ) : CBoxEvent
     /** Cursor too old: drop local state and refetch. */
     data object Reset : CBoxEvent
@@ -357,6 +489,7 @@ internal object CBoxJson {
         body = j.arr("body")?.strings().orEmpty(),
         clipped = j.bool("clipped") == true,
         fullBody = j.arr("full_body")?.strings().orEmpty(),
+        sessionOnly = j.bool("session_only") == true,
     )
 
     /** null when the row has no id (skipped). */
@@ -386,8 +519,59 @@ internal object CBoxJson {
             archivedAt = j.num("archivedAt"),
             source = CBoxSource.of(j.text("source")),
             attach = CBoxAttach.of(j.text("attach")),
+            live = live(j),
+            canEnd = j.bool("canEnd") ?: false,
+            tabColor = tabColor(j.text("tabColor")),
         )
     }
+
+    /** `#rrggbb` → opaque ARGB; anything else is no colour. */
+    fun tabColor(raw: String?): Long? =
+        raw?.takeIf { TAB_COLOR.matches(it) }?.let { 0xFF000000L or it.drop(1).toLong(16) }
+
+    private val TAB_COLOR = Regex("#[0-9a-fA-F]{6}")
+
+    /**
+     * The `live` object of a session or status payload; null when absent, not an object or unreadable (never throws:
+     * an odd `live` must not cost the session row). Every field is optional; counts never go below 0.
+     */
+    fun live(parent: JSONObject): CBoxLive? = runCatching {
+        val j = parent.obj("live") ?: return@runCatching null
+        fun tool(t: JSONObject?) = t?.let {
+            val name = it.text("name").orEmpty()
+            val summary = it.text("summary").orEmpty()
+            if (name.isBlank() && summary.isBlank()) null else CBoxLive.Tool(name, summary, it.num("startedAt"))
+        }
+        val turn = j.obj("turn")
+        fun agentList(key: String) = j.arr(key).lenient { a ->
+            CBoxLive.Agent(a.str("id").orEmpty(), a.text("type").orEmpty(), a.num("startedAt"), tool(a.obj("tool")))
+        }
+        val agents = agentList("agents")
+        val tasks = agentList("tasks")
+        val wait = j.obj("wait")?.let { w ->
+            CBoxLive.Wait(w.text("kind").orEmpty(), w.num("since"), w.arr("questions").lenient { q ->
+                q.text("question")?.takeIf(String::isNotBlank)?.let { CBoxLive.Question(it, q.arr("options")?.strings().orEmpty()) }
+            })
+        }
+        CBoxLive(
+            phase = CBoxLive.Phase.of(j.text("phase")),
+            detail = j.text("detail")?.takeIf(String::isNotBlank),
+            since = j.num("since"),
+            source = j.text("source")?.takeIf(String::isNotBlank) ?: "hooks",
+            turnStartedAt = turn?.num("startedAt"),
+            turnSystem = turn?.bool("system") == true,
+            tool = tool(j.obj("tool")),
+            toolsRunning = (j.int("toolsRunning") ?: 0).coerceAtLeast(0),
+            agents = agents,
+            agentsRunning = (j.int("agentsRunning") ?: agents.size).coerceAtLeast(0),
+            tasks = tasks,
+            tasksRunning = (j.int("tasksRunning") ?: tasks.size).coerceAtLeast(0),
+            wait = wait,
+            error = j.obj("error")?.text("kind")?.takeIf(String::isNotBlank),
+            contextPct = j.obj("context")?.int("pct")?.takeIf { it in 0..1000 },
+            updatedAt = j.num("updatedAt"),
+        )
+    }.getOrNull()
 
     /**
      * `close_error` (the PC's persisted reason); an agent that only sets `error: close_failed|kill_failed` or the
@@ -423,6 +607,63 @@ internal object CBoxJson {
             delivery = CBoxMessage.Delivery.of(j.text("delivery")),
             hold = j.text("hold")?.takeIf(String::isNotBlank),
             parts = j.arr("parts")?.strings().orEmpty(),
+            blocks = j.arr("blocks").lenient(::block),
+            workedSecs = j.long("workedSecs")?.takeIf { it > 0 },
+        )
+    }
+
+    /**
+     * One `blocks` entry (blocks-contract.md). Lenient like the rest: an unknown `kind` (a newer agent) or a row that
+     * can't be read is skipped (null), missing fields default; a text block with no text is dropped.
+     */
+    fun block(j: JSONObject): CBoxBlock? = when (j.text("kind")) {
+        "text" -> j.text("text")?.takeIf(String::isNotBlank)?.let { CBoxBlock.Text(it) }
+        "tool" -> CBoxBlock.Tool(
+            id = j.str("id").orEmpty(),
+            name = j.text("name").orEmpty(),
+            label = j.text("label").orEmpty(),
+            summary = j.text("summary").orEmpty(),
+            desc = j.text("desc")?.takeIf(String::isNotBlank),
+            status = CBoxBlock.ToolStatus.of(j.text("status")),
+            errorLine = j.text("errorLine")?.takeIf(String::isNotBlank),
+            note = j.text("note")?.takeIf(String::isNotBlank),
+            preview = j.arr("outputPreview")?.strings().orEmpty(),
+            outputLines = j.int("outputLines"),
+            diff = j.obj("diff")?.let { runCatching { diff(it) }.getOrNull() },
+        )
+        "thinking" -> CBoxBlock.Thinking(j.int("secs")?.takeIf { it > 0 })
+        "note" -> j.text("text")?.takeIf(String::isNotBlank)?.let { CBoxBlock.Note(it) }
+        "compacted" -> CBoxBlock.Compacted(j.long("tokens")?.takeIf { it > 0 }, j.text("trigger"))
+        "recap" -> j.text("text")?.takeIf(String::isNotBlank)?.let { CBoxBlock.Recap(it) }
+        "elided" -> CBoxBlock.Elided(j.int("tools")?.coerceAtLeast(0) ?: 0)
+        else -> null
+    }
+
+    /** A tool's `diff` (also the lazy route's): hunks of ` `/`-`/`+` lines; a hunk without lines is dropped. */
+    fun diff(j: JSONObject) = CBoxDiff(
+        added = j.int("added") ?: 0,
+        removed = j.int("removed") ?: 0,
+        hunks = j.arr("hunks").lenient { h ->
+            val lines = h.arr("lines")?.strings().orEmpty()
+            if (lines.isEmpty()) null else CBoxHunk(h.int("oldStart") ?: 0, h.int("newStart") ?: 0, lines)
+        },
+        truncated = j.bool("truncated") == true,
+    )
+
+    /** `GET /sessions/{id}/tools/{tool_use_id}`: one call in full. */
+    fun toolDetail(raw: String): CBoxToolDetail {
+        val j = JSONObject(raw)
+        return CBoxToolDetail(
+            id = j.str("id").orEmpty(),
+            label = j.text("label") ?: j.text("name").orEmpty(),
+            summary = j.text("summary").orEmpty(),
+            status = j.text("status").orEmpty(),
+            output = j.text("output").orEmpty(),
+            outputTruncated = j.bool("outputTruncated") == true,
+            outputLines = j.int("outputLines"),
+            images = j.int("images") ?: 0,
+            diff = j.obj("diff")?.let { runCatching { diff(it) }.getOrNull() },
+            input = j.obj("input")?.toString(2) ?: j.text("inputText").orEmpty(),
         )
     }
 
@@ -508,7 +749,7 @@ internal object CBoxJson {
             "status" -> {
                 val sid = j.str("sessionId") ?: return@runCatching null
                 val state = j.text("state") ?: return@runCatching null
-                CBoxEvent.Status(sid, CBoxState.of(state), j.text("activity"), j.obj("prompt")?.let(::prompt), j.long("epoch"))
+                CBoxEvent.Status(sid, CBoxState.of(state), j.text("activity"), j.obj("prompt")?.let(::prompt), j.long("epoch"), live(j))
             }
             else -> null
         }
@@ -588,7 +829,17 @@ internal fun cboxError(code: Int, body: String?): String? {
         detail == "prompt_changed" -> "The question on the PC changed partway, so the rest of the keys weren't pressed."
         detail == "computer_idle" -> "Claude isn't working on the PC right now."
         detail == "not_waiting" -> "Claude isn't asking anything on the PC right now."
-        detail == "computer_read_only" -> "This PC chat can't be matched to its tab, so it's read-only on the phone."
+        detail == "computer_read_only" -> "This PC chat can't be reached from the phone, so it's read-only here."
+        // 1.17.0: pc-arch's (Linux pc-agent, tmux) refusals; nothing was typed or pressed on the PC.
+        detail == "pc_terminal_closed" -> "No terminal is open on the PC. Open kitty there, then try Show on PC again."
+        detail == "stopped_on_pc" -> "Claude on the PC holds phone messages after a Stop. Type something there first."
+        detail == "pc_command" -> "Slash and ! commands can't be sent from the phone to this chat. Type them on the PC."
+        detail == "inbox_unavailable" -> "This chat on the PC can't take phone messages. Restart it in tmux on the PC."
+        detail == "answer_on_pc" -> "Answer this one on the PC."
+        detail == "state_moved" -> "Claude's state on the PC just changed, so nothing was pressed. Look again."
+        detail == "pc_scrolling" -> "Someone is scrolling that pane on the PC, so nothing was pressed."
+        detail == "pc_synchronized" -> "That pane's window has synchronized panes on the PC, so nothing was pressed."
+        detail == "pc_input_off" -> "That pane's input is off on the PC, so nothing was pressed."
         detail == "unavailable" -> "Couldn't reach this chat's tab on the PC. Try again in a moment."
         detail == "computer_not_supported" -> "That isn't available for a chat running on the PC."
         detail == "bad_text" -> "That text can't be typed on the PC."

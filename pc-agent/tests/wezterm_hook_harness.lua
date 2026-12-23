@@ -168,7 +168,8 @@ local function new_world(opts)
 
   local gui = {
     active_workspace = function() return w.active_ws end,
-    -- MuxTab:get_size() of the tab their window shows; opts.tab_size = false: no active tab.
+    active_pane = function() return { pane_id = function() return 1 end } end,
+    -- MuxTab:get_size() of the tab his window shows; opts.tab_size = false: no active tab.
     active_tab = function()
       if opts.tab_size == false then error('no active tab') end
       local size = opts.tab_size or { cols = 211, rows = 49 }
@@ -229,6 +230,15 @@ local function new_world(opts)
         return out
       end,
       set_active_workspace = function(ws) w.stats.mux_set_active = w.stats.mux_set_active + 1; w.active_ws = ws end,
+      -- His mux's workspaces: the active one, every window's, and opts.workspaces (background ones).
+      get_workspace_names = function()
+        local seen, out = {}, {}
+        local function add(ws) if ws and not seen[ws] then seen[ws] = true; out[#out + 1] = ws end end
+        add(w.active_ws)
+        for _, id in ipairs(w.windows) do add(w.windows[id].ws) end
+        for _, ws in ipairs(opts.workspaces or {}) do add(ws) end
+        return out
+      end,
       spawn_window = function(spec)
         -- opts.sized_spawn_error: WezTerm rejects a width/height (raised before any window exists).
         if opts.sized_spawn_error and (spec.width or spec.height) then error(opts.sized_spawn_error) end
@@ -597,6 +607,39 @@ case('a_config_reload_leaves_exactly_one_poll_loop', function()
   assert(w.stats.call_afters == 2, 'one registration per load')
   local r = ask(w, 'a1', show_req())
   assert(r and r.ok and #w.stats.spawns == 1, 'answered once')
+end)
+
+-- Mux hosting's Show on PC: pc-agent activates the chat's pane over the cli; the hook only brings its
+-- workspace up in his window, through the same guarded action as his own keys.
+local function ws_req(name)
+  return string.format('{"v":1,"kind":"workspace","name":"%s"}', name)
+end
+
+case('the_workspace_kind_switches_his_window_to_an_existing_workspace', function()
+  local w = started()
+  w.new_window('Phone Chats') -- pc-agent's one window of chat tabs
+  local r = ask(w, 'w1', ws_req('Phone Chats'))
+  assert(r and r.ok == true and r.switched == true, 'answer: ' .. tostring(r and json_encode(r)))
+  assert(w.stats.switches == 1 and w.active_ws == 'Phone Chats', 'one SwitchToWorkspace to Phone Chats')
+  assert(#w.stats.spawns == 0 and w.stats.default_spawns == 0, 'nothing spawned')
+  assert(w.stats.focus == 0 and w.stats.mux_set_active == 0 and w.stats.title_msgs == 0, 'no focus, unguarded switch or title')
+  local again = ask(w, 'w2', ws_req('Phone Chats'))
+  assert(again and again.ok == true and again.switched == false and w.stats.switches == 1, 'already shown: no second switch')
+end)
+
+case('the_workspace_kind_never_makes_a_workspace_or_acts_detached', function()
+  local w = started({ workspaces = { 'Phone Chats' } })
+  local r = ask(w, 'w1', ws_req('Nope'))
+  assert(r and r.ok == false and r.error == 'no such workspace', 'unknown: ' .. tostring(r and json_encode(r)))
+  for i, body in ipairs({ '{"v":1,"kind":"workspace"}', '{"v":1,"kind":"workspace","name":""}',
+                          ws_req(string.rep('x', 300)) }) do
+    local b = ask(w, 'wb' .. i, body)
+    assert(b and b.ok == false and b.error == 'bad request', 'bad ' .. i .. ': ' .. tostring(b and json_encode(b)))
+  end
+  assert(w.stats.switches == 0 and w.active_ws == 'default', 'his window left alone')
+  local d = started({ workspaces = { 'Phone Chats' }, domain = 'Detached' })
+  local rd = ask(d, 'w1', ws_req('Phone Chats'))
+  assert(rd and rd.ok == false and d.stats.switches == 0 and d.stats.server_starts == 0, 'detached: refused, nothing started')
 end)
 
 -- ------------------------------------------------------------------ run

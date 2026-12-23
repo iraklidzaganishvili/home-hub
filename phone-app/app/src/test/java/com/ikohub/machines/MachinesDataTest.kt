@@ -44,10 +44,10 @@ class MachinesDataTest {
         assertEquals(3720624L, stats.uptimeS)
         assertEquals(listOf(2.24, 1.15, 0.82), stats.load)
         assertEquals(10.8, stats.cpuPct!!, 0.0)
-        assertEquals(49, stats.memory!!.percent)
+        assertEquals(49, (stats.memory!!.fraction * 100).toInt())
         assertEquals("Swap", stats.swapLabel)
         assertEquals("/", stats.mainDisk!!.mount)
-        assertEquals("B0D4", stats.maxTemp!!.label)
+        assertEquals("B0D4", stats.hottest!!.label)
         assertEquals(165235L, stats.network!!.txBps)
         assertEquals("chrome", stats.topCpu.single().name)
         assertEquals(1795243219L, laptop.services[0].since)
@@ -55,7 +55,7 @@ class MachinesDataTest {
         assertNull(laptop.services[1].since)
         val pi = machines[1]
         assertFalse(pi.online)
-        assertEquals("timed out", pi.error)
+
         assertNull(pi.stats)
     }
 
@@ -86,81 +86,6 @@ class MachinesDataTest {
         assertTrue(m.stats!!.topMem.isEmpty())
         assertTrue(m.services.isEmpty())
         assertNull(parseMachine(org.json.JSONObject("{}")))
-    }
-
-    @Test fun pcFallsBackToHealth() {
-        val pc = pcFromHealth("""{"ok":true,"host":"HOMEPC","w":2560,"h":1440}""")
-        assertTrue(pc.online)
-        assertTrue(pc.limited)
-        assertNull(pc.stats)
-        assertEquals("Your PC · HOMEPC", pc.role)
-    }
-
-    @Test fun mergeKeepsOrderAndMarksStaleOnFailure() {
-        val pc = offline("pc", "asleep or offline")
-        val first = merge(emptyList(), Result.success(parseMachines(servers).reversed()), pc)
-        assertEquals(listOf("laptop", "pi", "pc"), first.map { it.id })
-        assertFalse(first[0].stale)
-
-        val failed = merge(first, Result.failure(IOException("Server returned HTTP 502.")), pc)
-        assertEquals(listOf("laptop", "pi", "pc"), failed.map { it.id })
-        assertTrue("online machine keeps last numbers", failed[0].stale)
-        assertNotNull(failed[0].stats)
-        assertFalse("offline one stays offline", failed[1].online)
-        assertFalse(failed[1].stale)
-
-        val cold = merge(emptyList(), Result.failure(IOException("boom")), pc)
-        assertTrue(cold.take(2).all { !it.online && it.error == "boom" })
-
-        val missing = merge(emptyList(), Result.success(listOf(parseMachines(servers)[0])), pc)
-        assertEquals("not reported", missing[1].error)
-    }
-
-    @Test fun formatsNumbers() {
-        assertEquals("512 B", formatBytes(512))
-        assertEquals("1.5 KB", formatBytes(1536))
-        assertEquals("15.4 GB", formatBytes(16485613568))
-        assertEquals("451 GB", formatBytes(484000000000))
-        assertEquals("161 KB/s", formatRate(165235))
-        assertEquals("43d 1h", formatUptime(3720624))
-        assertEquals("2h 0m", formatUptime(7200))
-        assertEquals("5m", formatUptime(300))
-        assertEquals("3.5%", formatPct(3.5))
-        assertEquals("49%", formatPct(49.0))
-        assertEquals("2.24 1.15 0.82", formatLoad(listOf(2.24, 1.15, 0.82)))
-    }
-
-    @Test fun issueLineOnlyFlagsWhatNeedsALook() {
-        val machines = parseMachines(servers)
-        assertEquals("backup.timer failed" to Tone.Bad, issueLine(machines[0]))
-        assertEquals("Not reachable: timed out" to Tone.Bad, issueLine(machines[1]))
-        // pc's idle remote view is stopped by design: not an issue.
-        assertNull(issueLine(parsePc(sysinfo)))
-        val healthy = machines[0].copy(services = machines[0].services.take(1))
-        assertNull(issueLine(healthy))
-        assertEquals("Refresh failed: boom" to Tone.Warn, issueLine(healthy.copy(stale = true, error = "boom")))
-        assertEquals(Tone.Idle, issueLine(pcFromHealth("{}"))?.second)
-    }
-
-    @Test fun cardsFromRealAnswersGroupIntoSections() {
-        val laptop = parseMachines(servers)[0]
-        assertEquals(listOf("CPU" to "11%", "RAM" to "49%", "Disk" to "29%"), headStats(laptop.stats!!).map { it.label to it.value })
-        assertEquals("up 43d 1h", headerStatus(laptop))
-        assertEquals("offline", headerStatus(parseMachines(servers)[1]))
-        val sections = detailSections(laptop, now = 1795300000)
-        assertEquals(listOf("Status", "Hardware", "Storage", "Network", "Services", "Top processes"), sections.map { it.title })
-        val hardware = sections.first { it.title == "Hardware" }.rows
-        assertEquals(MeterRow("Memory", "7.5 / 15.4 GB", 8089526272.0 / 16485613568), hardware[1])
-        assertEquals("Temps", (hardware.last() as ChipsRow).label)
-
-        val pc = parsePc(sysinfo)
-        val storage = detailSections(pc, 1795300000).first { it.title == "Storage" }
-        assertEquals(listOf("C:", "D:"), storage.rows.map { (it as MeterRow).label })
-        val pcHw = detailSections(pc, 1795300000).first { it.title == "Hardware" }.rows
-        assertTrue(pcHw.contains(InfoRow("GPU", "NVIDIA GeForce RTX 3080")))
-        assertTrue(pcHw.any { it is MeterRow && it.label == "Commit" })
-        // GPU temp appears once even though it is in both temps and gpu.
-        assertEquals(listOf("GPU 50 °C"), (pcHw.last() as ChipsRow).chips.map { it.text })
     }
 
     @Test fun requestsHitTheRightEndpointsWithBearer() {

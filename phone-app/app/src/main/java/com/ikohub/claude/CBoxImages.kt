@@ -10,7 +10,6 @@ import android.provider.MediaStore
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -337,7 +336,7 @@ internal fun CBoxInlineImage(f: CBoxFile, compact: Boolean = false, modifier: Mo
     val shape = RoundedCornerShape(10.dp)
     val maxW = if (compact) 210.dp else 640.dp
     val maxH = if (compact) 230.dp else 320.dp
-    val frame = modifier.widthIn(max = maxW).clip(shape).border(0.5.dp, TermColors.rule, shape)
+    val frame = modifier.widthIn(max = maxW).clip(shape)
     when (state) {
         is ImageLoad.Ready -> {
             val ratio = (state.bitmap.width.toFloat() / state.bitmap.height.coerceAtLeast(1)).coerceIn(0.2f, 5f)
@@ -347,7 +346,13 @@ internal fun CBoxInlineImage(f: CBoxFile, compact: Boolean = false, modifier: Mo
         }
         ImageLoad.Loading -> Box(frame.fillMaxWidth().height(if (compact) 140.dp else 180.dp).background(TermColors.raised)
             .semantics { contentDescription = "Loading image ${f.name}" }, contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = TermColors.dim)
+            // R2: the sized box says what is coming (name, size) under the spinner, so a slow download isn't a blank box.
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 12.dp)) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = TermColors.dim)
+                Spacer(Modifier.height(8.dp))
+                Text(f.name, style = Term.label, color = TermColors.dim, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                if (f.size > 0) Text(cboxFileSize(f.size), style = Term.label, color = TermColors.faint, maxLines = 1)
+            }
         }
         is ImageLoad.Failed -> Row(frame.background(TermColors.raised).clickable(role = Role.Button, onClick = retry)
             .padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -362,6 +367,13 @@ internal fun CBoxInlineImage(f: CBoxFile, compact: Boolean = false, modifier: Mo
         }
     }
     if (viewing) CBoxImageViewer(f) { viewing = false }
+}
+
+/** "471 KB", "1.2 MB", "820 B". */
+internal fun cboxFileSize(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${(bytes + 512) / 1024} KB"
+    else -> String.format(java.util.Locale.ROOT, "%.1f MB", bytes / 1048576.0)
 }
 
 /** Full screen, black: pinch-zoom and pan, double-tap toggles 1×/2.5×; Close, Share, Save on top. */

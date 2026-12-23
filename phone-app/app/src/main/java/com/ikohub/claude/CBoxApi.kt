@@ -2,6 +2,7 @@ package com.ikohub.claude
 
 import com.ikohub.HubApi
 import com.ikohub.HubConfig
+import com.ikohub.callFor
 import com.ikohub.httpErrorMessage
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -68,6 +69,15 @@ internal interface CBoxService {
     /** 1.6.4 K8: the session's "/" commands (`GET .../commands`; the PC caches per folder for a minute, [fresh] skips
      *  that). Fakes that don't implement it fail the fetch: the popup shows "Couldn't load commands". */
     suspend fun commands(id: String, fresh: Boolean = false): CBoxSlashList = throw IOException("commands not supported")
+
+    /** One tool call of the chat in full (`GET .../tools/{toolId}`, pc-transcript agents; older ones 404). Fakes fail. */
+    suspend fun tool(id: String, toolId: String): CBoxToolDetail = throw IOException("tool output not supported")
+
+    /**
+     * 1.10.1: `GET /cbox/usage`, the status line's numbers (weekly usage, per-chat context / cache / spend). An older
+     * pc-agent answers 404 (the feature stays hidden); fakes that don't implement it do the same.
+     */
+    suspend fun usage(): CBoxUsage = throw CBoxHttpException(404, "not_found", "usage not supported")
 }
 
 internal class CBoxHttp(config: HubConfig) : CBoxService {
@@ -89,10 +99,13 @@ internal class CBoxHttp(config: HubConfig) : CBoxService {
 
     private suspend fun <T> fetch(request: Request, client: OkHttpClient = HubApi.client, read: (String) -> T): T =
         suspendCancellableCoroutine { cont ->
-            val call = client.newCall(request)
+            val call = client.callFor(request)
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) = cont.resumeWithException(e)
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!call.isCanceled()) hub.pcUnreachable(request)
+                    cont.resumeWithException(e)
+                }
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val value = response.use {
@@ -159,11 +172,18 @@ internal class CBoxHttp(config: HubConfig) : CBoxService {
     internal fun commandsRequest(id: String, fresh: Boolean): Request =
         cbox("sessions", safe(id), "commands", query = buildMap { if (fresh) put("fresh", "1"); put("computer", "1") }).build()
     override suspend fun commands(id: String, fresh: Boolean) = fetch(commandsRequest(id, fresh), read = CBoxSlashList::parse)
+    /** `GET /cbox/sessions/{id}/tools/{toolId}?computer=1` (PC chats need it; phone chats ignore it, like the snapshot). */
+    internal fun toolRequest(id: String, toolId: String): Request =
+        cbox("sessions", safe(id), "tools", safe(toolId), query = mapOf("computer" to "1")).build()
+    override suspend fun tool(id: String, toolId: String) = fetch(toolRequest(id, toolId), read = CBoxJson::toolDetail)
     /** `POST /cbox/sessions/{id}/end` (built separately so tests can check it without a network). */
     internal fun endRequest(id: String): Request = cbox("sessions", safe(id), "end").postJson("{}")
     override suspend fun end(id: String): CBoxSession =
         cboxEndOrArchive({ fetch(endRequest(id), slowClient, CBoxJson::sessionBox) }, { patch(id, archived = true) })
     override suspend fun viewerAvailable() = fetch(hub.pc("health").build(), read = CBoxJson::viewerAvailable)
+    /** `GET /cbox/usage` (built separately so tests can check it without a network). */
+    internal fun usageRequest(): Request = cbox("usage").build()
+    override suspend fun usage(): CBoxUsage = fetch(usageRequest(), read = CBoxUsageJson::parse)
 
     /**
      * The SSE stream, read on OkHttp's thread. Cancelling the collector cancels the call at once (awaitClose), so a

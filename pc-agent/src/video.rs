@@ -13,10 +13,10 @@ pub struct Params {
 }
 
 pub struct Settings {
-    fps: u32,
-    mbps: u32,
-    height: u32,
-    cursor_overlay: bool,
+    pub fps: u32,
+    pub mbps: u32,
+    pub height: u32,
+    pub cursor_overlay: bool,
 }
 
 impl Params {

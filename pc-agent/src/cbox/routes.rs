@@ -74,6 +74,12 @@ pub struct CboxSettings {
     /// else: logged, inbox.
     #[serde(default, deserialize_with = "keep_null")]
     pub delivery: Option<Value>,
+    /// Live state from Claude's hook event logs (`hook ev`, live.rs). Absent = on; `"off"` or
+    /// `false` = the logs are ignored (the old derivation exactly: the kill switch). Anything else
+    /// fails safe: logged, off. Absent by default: an older agent refuses the unknown key (and
+    /// turns the Claude box off), so a rollback to one must remove it.
+    #[serde(default, deserialize_with = "keep_null")]
+    pub live: Option<Value>,
     #[serde(default)]
     pub term: TermSettings,
 }
@@ -139,9 +145,22 @@ impl CboxSettings {
         }
     }
 
+    /// `live`: absent, `true` or `"on"` = on; `false` or `"off"` = off; anything else = off.
+    pub fn live(&self) -> bool {
+        match &self.live {
+            None => true,
+            Some(Value::Bool(on)) => *on,
+            Some(Value::String(s)) => s == "on",
+            Some(_) => false,
+        }
+    }
+
     /// Settings that loaded but were not understood (each line for the agent log).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(other) = self.live.as_ref().filter(|v| !v.is_boolean() && !matches!(v.as_str(), Some("on" | "off"))) {
+            out.push(format!("cbox.json: live must be \"on\" or \"off\", got {other}: live state from hooks is off"));
+        }
         if let Some(other) = self.hosting.as_ref().filter(|v| !matches!(v.as_str(), Some("mux" | "conpty"))) {
             out.push(format!("cbox.json: hosting must be \"mux\" or \"conpty\", got {other}: chats run in the ConPTY"));
         }
@@ -305,7 +324,7 @@ async fn pc_reads_need_opt_in(
     next.run(request).await
 }
 
-/// What a computer session never offers: end/close/resume/rename/show on PC
+/// What a computer session never offers: close/resume/rename, and off tmux also end and show on PC
 /// (`computer_not_supported`). Send, keys, prompt and interrupt go to [`computer_write`].
 fn computer_refused(_write: &str) -> Response {
     api_error(StatusCode::CONFLICT, computer::NOT_SUPPORTED, "Not available for a chat running on the PC")
@@ -367,8 +386,11 @@ async fn list(State(cb): State<Cbox>, Query(query): Query<HashMap<String, String
         pc.touch();
         // Never hold the list (phone rows included) behind a discovery pass: the cached rows go
         // out now, the refresh runs in the background (single-flight: `tick` skips while one
-        // runs; changes reach the app as `session` events). Only the very first list waits a little.
-        let first = pc.passes() == 0;
+        // runs; changes reach the app as `session` events). Only the very first list waits a little,
+        // and so does the first one after discovery paused (no app client for ACTIVE_FOR): its
+        // cached rows are as old as the pause, so the app came back to PC chats the user closed since
+        // still listed and those he opened missing until the pass's events came.
+        let first = pc.passes() == 0 || pc.paused();
         let bg = pc.clone();
         let refresh = tokio::task::spawn_blocking(move || bg.refresh_if_stale());
         if first {
@@ -427,6 +449,85 @@ async fn snapshot(State(cb): State<Cbox>, UrlPath(id): UrlPath<String>, Query(qu
             }
             v
         })
+    })
+    .await
+}
+
+/// A phone session's transcripts, newest first (its current sid, then the older ones), as the
+/// session layer finds them, and the projects folder they must stay inside.
+fn box_transcripts(m: &Manager, session: &Value) -> (Vec<PathBuf>, PathBuf) {
+    let projects = m.conf.projects_for(session);
+    let sid = session["sid"].as_str().unwrap_or_default();
+    let mut sids = vec![sid.to_owned()];
+    sids.extend(session["sids"].as_array().into_iter().flatten().rev().filter_map(Value::as_str).map(str::to_owned));
+    let paths = sids.iter().filter(|s| !s.is_empty()).map(|s| match session["transcript"].as_str().filter(|p| !p.is_empty() && s == sid) {
+        Some(path) => PathBuf::from(path),
+        None => super::sessions::find_transcript(&projects, s).unwrap_or_else(|| {
+            projects.join(super::sessions::cwd_slug(session["cwd"].as_str().unwrap_or_default())).join(format!("{s}.jsonl"))
+        }),
+    }).collect();
+    (paths, projects)
+}
+
+fn no_tool() -> ApiError {
+    ApiError { status: 404, code: "not_found", message: "No such tool call".into() }
+}
+
+/// Plan 4.1: `GET /api/cbox/sessions/{id}/tools/{tool_use_id}`: one tool call of the session in
+/// full (input, output up to 256 KB, diff up to 1000 lines), read from that session's own
+/// transcript (contained in its projects folder) on tap; message events carry only a preview.
+/// A PC chat needs `?computer=1` like its snapshot. 404 for an unknown session or call.
+async fn tool(State(cb): State<Cbox>, UrlPath((id, tool_id)): UrlPath<(String, String)>, Query(query): Query<HashMap<String, String>>) -> Response {
+    if !super::transcript::valid_tool_id(&tool_id) {
+        return reply(no_tool());
+    }
+    let found = |hit: std::io::Result<Option<Value>>| match hit {
+        Ok(Some(v)) => Ok(v),
+        _ => Err(no_tool()),
+    };
+    if computer::is_computer_id(&id) {
+        if !wants_computer(&query) {
+            return not_found();
+        }
+        return computer_call(&cb, move |pc, _| {
+            let path = pc.transcript(&id).ok_or_else(|| ApiError { status: 404, code: "not_found", message: "No such session".into() })?;
+            // The folder the chat's reader is held to: the projects folder above the cwd's.
+            let projects = path.parent().and_then(Path::parent).map(Path::to_path_buf);
+            found(super::transcript::tool_detail(projects.as_deref(), &path, &tool_id))
+        })
+        .await;
+    }
+    call(&cb.manager, StatusCode::OK, move |m| {
+        let session = m.get(&id)?;
+        let (paths, projects) = box_transcripts(m, &session);
+        for path in paths {
+            if let Ok(Some(v)) = super::transcript::tool_detail(Some(&projects), &path, &tool_id) {
+                return Ok(v);
+            }
+        }
+        Err(no_tool())
+    })
+    .await
+}
+
+/// `GET /api/cbox/usage`: weekly usage (account files) and each listed chat's diagnostics from
+/// its status-line file (`cbox/usage.rs`). Phone chats by their current Claude sid, PC chats as
+/// last discovered (no discovery pass here: never held behind `wezterm cli`). Missing or garbled
+/// files are nulls; a registry that can't be read only leaves the phone chats out.
+async fn usage(State(cb): State<Cbox>) -> Response {
+    let pc = cb.computer.clone();
+    call(&cb.manager, StatusCode::OK, move |m| {
+        let mut rows = m.sessions(false).unwrap_or_default();
+        if let Some(pc) = pc {
+            rows.extend(pc.sessions());
+        }
+        let chats: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|s| Some((s["id"].as_str()?.to_owned(), s["sid"].as_str().filter(|sid| !sid.is_empty())?.to_owned())))
+            .collect();
+        let home = super::usage::claude_home();
+        super::usage::gc_when_due(home.as_deref());
+        Ok(super::usage::report(home.as_deref(), super::pty::now(), &chats))
     })
     .await
 }
@@ -520,6 +621,17 @@ async fn action(State(cb): State<Cbox>, UrlPath((id, name)): UrlPath<(String, St
                 None => Err(ApiError { status: 409, code: "viewer_unavailable", message: "The PC window is not available right now".into() }),
             })
             .await;
+        }
+        // tmux (pc-arch `--linux-pc`, design §6; no mux off Windows): Show on PC selects the user's
+        // own chat's window and pane in place after a full `Tmux::check`; nothing is typed. A chat
+        // with no pane (plain kitty) is refused there (409 `computer_read_only`).
+        if name == "show" && cb.computer.as_ref().is_some_and(|pc| pc.tmux_mode()) {
+            return computer_call(&cb, move |pc, _| pc.show_tmux(&id)).await;
+        }
+        // tmux: End chat closes the chat's own pane, like Alt+Q on the PC. A write, so the
+        // `computer_send: false` kill switch refuses it too.
+        if name == "end" && cb.computer.as_ref().is_some_and(|pc| pc.tmux_mode()) {
+            return computer_write(&cb, StatusCode::OK, move |pc| pc.end_tmux(&id)).await;
         }
         return computer_refused(&name);
     }
@@ -708,12 +820,21 @@ async fn events(State(cb): State<Cbox>, Query(query): Query<HashMap<String, Stri
         .into_response()
 }
 
-/// Every `/api/cbox` request (all behind the bearer layer): the phone app is in use, so the warm
-/// spare Claude may run ([`Manager::touch`], lock-free).
+/// Every `/api/cbox` request (all behind the bearer layer) but a usage read: the phone app is in
+/// use, so the warm spare Claude may run ([`Manager::touch`], lock-free).
 async fn in_use(State(manager): State<Arc<Manager>>, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    manager.touch();
+    if request.uri().path() != USAGE_PATH {
+        manager.touch();
+    }
     next.run(request).await
 }
+
+/// The usage numbers are also read by the app's 15-minute background check (usage alerts, the
+/// widget) with the app put away: counted as "in use", it kept a spare Claude running all day,
+/// re-made each time it was dropped (agent.log 12-03: 83 of 207 "phone app idle" drops followed
+/// by a new spare within 10 s, one spare after another all day on 12-03). The Claude screen
+/// itself lists and streams, so it still counts.
+const USAGE_PATH: &str = "/api/cbox/usage";
 
 fn build<S: Clone + Send + Sync + 'static>(manager: Arc<Manager>, computer: Option<Arc<ComputerManager>>, heartbeat: Duration) -> Router<S> {
     // Old apps' streams replay phone events from their own ring once PC chats share the bus.
@@ -726,6 +847,8 @@ fn build<S: Clone + Send + Sync + 'static>(manager: Arc<Manager>, computer: Opti
         .route("/api/cbox/sessions/{id}/keys", post(keys))
         .route("/api/cbox/sessions/{id}/prompt", post(prompt))
         .route("/api/cbox/sessions/{id}/{action}", post(action))
+        .route("/api/cbox/sessions/{id}/tools/{tool_id}", get(tool))
+        .route(USAGE_PATH, get(usage))
         .route("/api/cbox/events", get(events))
         // K8: GET /api/cbox/sessions/{id}/commands
         .merge(super::slash::router_with(state.manager.clone(), state.computer.clone()).layer(axum::middleware::from_fn(pc_reads_need_opt_in)))
@@ -994,6 +1117,89 @@ mod tests {
         let (status, reply) = testkit::http(addr, "POST", &keys, &json!({"keys": ["Down"], "card_rev": rev}).to_string()).await;
         assert_eq!(status, 200, "{reply}");
         assert_eq!(cli.writes().1, vec![b"\x1b[B".to_vec()]);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Plan 4.1: one tool call in full, from that chat's own transcript only: a PC chat needs
+    /// `?computer=1`; an unknown session, an unknown call or a malformed id is a 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_route_serves_one_call_of_the_chats_transcript() {
+        use crate::cbox::computer::testkit as ck;
+        let dir = tempfile::tempdir().unwrap();
+        let (m, pc, _procs, _cli, home) = with_computer(dir.path());
+        ck::append(&home, PC_SID, &[
+            json!({"type": "assistant", "uuid": "a9", "sessionId": PC_SID, "timestamp": "2026-11-23T03:00:06.000Z",
+                   "message": {"id": "m9", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01Q", "name": "PowerShell", "input": {"command": "Get-Date"}}]}}),
+            json!({"type": "user", "uuid": "r9", "sessionId": PC_SID, "timestamp": "2026-11-23T03:00:07.000Z",
+                   "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Q", "content": "Monday, 23 November"}]}}),
+        ]);
+        pc.tick();
+        let addr = testkit::serve(router_with(m.clone(), Some(pc.clone()), true)).await;
+        let id = format!("pc-{PC_SID}");
+        let (status, body) = testkit::http(addr, "GET", &format!("/api/cbox/sessions/{id}/tools/toolu_01Q?computer=1"), "").await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["status"].as_str(), v["output"].as_str(), v["label"].as_str()), (Some("ok"), Some("Monday, 23 November"), Some("PowerShell")));
+        assert_eq!(testkit::http(addr, "GET", &format!("/api/cbox/sessions/{id}/tools/toolu_01Q"), "").await.0, 404, "PC chats need the opt-in");
+        assert_eq!(testkit::http(addr, "GET", &format!("/api/cbox/sessions/{id}/tools/toolu_nope?computer=1"), "").await.0, 404);
+        assert_eq!(testkit::http(addr, "GET", &format!("/api/cbox/sessions/{id}/tools/..%2F..%2Fx?computer=1"), "").await.0, 404);
+        assert_eq!(testkit::http(addr, "GET", &format!("/api/cbox/sessions/{PHONE}/tools/toolu_01Q"), "").await.0, 404, "another chat's call");
+        assert_eq!(testkit::http(addr, "GET", "/api/cbox/sessions/nope/tools/toolu_01Q", "").await.0, 404);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// `GET /api/cbox/usage`: the account block and one diag per listed chat that has a line file,
+    /// keyed by the id the app uses (a phone chat by its Claude sid, a PC chat as `pc-<sid>`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_route_maps_line_files_to_chat_ids() {
+        use crate::cbox::computer::testkit as ck;
+        const PHONE_SID: &str = "5d1a8c2e-0000-4000-8000-00000000beef";
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path());
+        std::fs::create_dir_all(&m.conf.root).unwrap();
+        std::fs::write(
+            m.conf.root.join("sessions.json"),
+            json!({"version": 1, "sessions": [
+                {"id": PHONE, "sid": PHONE_SID, "title": "phone chat", "cwd": "C:\\x", "state": "stopped", "created": 1.0},
+                {"id": "cb-nosid", "title": "fresh", "cwd": "C:\\x", "state": "stopped", "created": 2.0}]})
+            .to_string(),
+        )
+        .unwrap();
+        m.start();
+        let home = ck::home().keep();
+        let procs = ck::FakeProcs::wezterm();
+        procs.chat(30852, 5000);
+        ck::pidfile(&home, 30852, PC_SID, 5000, json!({}));
+        ck::append(&home, PC_SID, &[ck::user(PC_SID, "hello pc", "2026-11-23T03:00:00.000Z")]);
+        let cli = Arc::new(ck::FakeCli::default());
+        cli.panes(&[(1, "✳ pc chat")]);
+        let pc = ck::manager(&home, procs, cli, std::collections::HashSet::new(), m.bus.clone());
+        pc.tick();
+        // The Claude home: a reading, and line files for both chats plus one for no listed chat.
+        let claude = dir.path().join("claude-home");
+        let lines = crate::cbox::usage::line_dir(&claude);
+        std::fs::create_dir_all(&lines).unwrap();
+        std::fs::create_dir_all(claude.join(".claude-2")).unwrap();
+        std::fs::write(claude.join(".claude-2/rate-limits.json"), r#"{"at": 1796071486.1, "seven_day": {"used_percentage": 88, "resets_at": 1796079600}}"#).unwrap();
+        for (sid, usd) in [(PHONE_SID, 1.0), (PC_SID, 2.0), ("0f0f0f0f-0000-4000-8000-000000000000", 3.0)] {
+            std::fs::write(lines.join(format!("{sid}.json")), json!({"at": 1.0, "profile": ".claude-2", "model": "Opus 5.5", "cost": {"usd": usd}}).to_string()).unwrap();
+        }
+        // SAFETY: the only test that sets it, and only `/api/cbox/usage` reads it.
+        unsafe { std::env::set_var("HOME_HUB_CLAUDE_HOME", &claude) };
+        let addr = testkit::serve(router_with(m.clone(), Some(pc.clone()), true)).await;
+        let (status, body) = testkit::http(addr, "GET", "/api/cbox/usage", "").await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["v"].as_i64(), v["account"]["profile"].as_str()), (Some(1), Some(".claude-2")));
+        assert_eq!(v["account"]["seven_day"], json!({"pct": 88, "resets_at": 1796079600}));
+        let mut keys: Vec<&String> = v["sessions"].as_object().unwrap().keys().collect();
+        keys.sort();
+        let pc_id = format!("pc-{PC_SID}");
+        let mut want = vec![PHONE.to_owned(), pc_id.clone()];
+        want.sort();
+        assert_eq!(keys, want.iter().collect::<Vec<_>>(), "{body}");
+        assert_eq!((v["sessions"][PHONE]["cost"]["usd"].as_f64(), v["sessions"][&pc_id]["cost"]["usd"].as_f64()), (Some(1.0), Some(2.0)));
+        assert_eq!(v["sessions"][PHONE]["cost"]["pts"], Value::Null, "no usage-cache.json: points unknown");
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -1296,6 +1502,39 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(pc.passes(), passes + 1, "single-flight: one pass, not one per list");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    // the user 12-03, sync after opening/closing chats on the PC: discovery pauses with no app client,
+    // so the first list after a pause served rows as old as the pause (a closed chat still listed
+    // as live and sendable). That list waits for a fresh pass, like the very first one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_list_after_a_pause_never_shows_a_pc_chat_closed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _, procs, cli, home) = with_computer(dir.path());
+        let slow = Arc::new(SlowCli { inner: cli, delay: std::sync::Mutex::new(Duration::ZERO) });
+        let pc = ComputerManager::new(home.clone(), procs.clone(), slow.clone(), Arc::new(std::collections::HashSet::new), m.bus.clone());
+        let addr = testkit::serve(router_with(m.clone(), Some(pc.clone()), true)).await;
+        let (_, body) = testkit::http(addr, "GET", "/api/cbox/sessions?computer=1", "").await;
+        assert!(body.contains(&format!("pc-{PC_SID}")), "{body}");
+        // The app goes away; the user closes the chat on the PC; the app comes back after the pause.
+        procs.remove(30852);
+        pc.age_last_pass(computer::ACTIVE_FOR);
+        *slow.delay.lock().unwrap() = Duration::from_millis(150);
+        let (status, body) = testkit::http(addr, "GET", "/api/cbox/sessions?computer=1", "").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains(&format!("pc-{PC_SID}")) && body.contains(PHONE), "the closed chat was listed: {body}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_usage_read_alone_never_keeps_the_spare_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path());
+        let addr = testkit::serve(router(m.clone(), true)).await;
+        let _ = testkit::http(addr, "GET", "/api/cbox/usage", "").await;
+        assert_eq!(m.used_at(), 0.0, "the app's background usage check is no sign of the Claude screen");
+        assert_eq!(testkit::http(addr, "GET", "/api/cbox/sessions", "").await.0, 200);
+        assert!(m.used_at() > 0.0, "a list still is");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

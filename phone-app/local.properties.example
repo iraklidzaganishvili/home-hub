@@ -1,0 +1,9 @@
+# Copy to local.properties. Everything here can also be set later in the app's Settings.
+sdk.dir=/path/to/Android/Sdk
+hub.url=http://<server's tailscale ip>:8790
+pc.url=http://<pc's tailscale ip>:8791
+# Optional: the same PC booted into Linux, and a laptop that only reports its system updates
+pc.arch.url=
+laptop.url=
+cbox.laptop.url=http://<server's tailscale ip>:8793
+api.token=

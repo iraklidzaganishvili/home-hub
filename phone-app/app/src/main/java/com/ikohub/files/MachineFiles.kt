@@ -1,10 +1,12 @@
 package com.ikohub.files
 
 import com.ikohub.HubApi
+import com.ikohub.HttpStatusException
 import com.ikohub.HubConfig
 import com.ikohub.PcEntry
+import com.ikohub.baseUrl
 import com.ikohub.bodyOrThrow
-import com.ikohub.httpErrorMessage
+import com.ikohub.callFor
 import com.ikohub.parseSearch
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -22,10 +24,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Where files are sent to and received from. pc = the user's PC (pc-agent); the others go through hub-api. */
-internal enum class FileMachine(val id: String, val label: String, val shares: String, val drop: String) {
-    Pc("pc", "pc", "Your PC: user folders and drives", "PhoneDrop"),
-    Laptop("laptop", "laptop", "Downloads · saved · Home Hub drop", "Home Hub drop"),
-    Pi("pi", "pi", "public · Home Hub drop", "Home Hub drop");
+internal enum class FileMachine(val id: String, val label: String, val drop: String) {
+    Pc("pc", "pc", "PhoneDrop"),
+    Laptop("laptop", "laptop", "home hub drop"),
+    Pi("pi", "pi", "home hub drop");
 
     companion object {
         fun of(id: String?) = entries.firstOrNull { it.id == id } ?: Pc
@@ -92,12 +94,14 @@ internal class MachineFiles(val config: HubConfig, val machine: FileMachine) {
     /** Like [HubApi.execute], with messages that name the machine instead of "Windows". */
     suspend fun <T> execute(request: Request, client: OkHttpClient = HubApi.client, read: (Response) -> T): T =
         suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
+            val call = client.callFor(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    continuation.resumeWithException(
-                        if (call.isCanceled()) e else IOException(offlineMessage(machine), e))
+                    if (call.isCanceled()) return continuation.resumeWithException(e)
+                    // pc may have switched between Windows and Arch: let PcHost look now.
+                    if (machine == FileMachine.Pc) api.pcUnreachable(request)
+                    continuation.resumeWithException(IOException(unreachableMessage(request), e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -105,7 +109,7 @@ internal class MachineFiles(val config: HubConfig, val machine: FileMachine) {
                         val value = response.use {
                             if (!it.isSuccessful) {
                                 val detail = runCatching { it.peekBody(4096).string() }.getOrNull()
-                                throw IOException(filesErrorMessage(machine, it.code, detail))
+                                throw HttpStatusException(it.code, filesErrorMessage(machine, it.code, detail))
                             }
                             read(it)
                         }
@@ -117,11 +121,18 @@ internal class MachineFiles(val config: HubConfig, val machine: FileMachine) {
             })
         }
 
+    /** pi's files, and Sonnet for every machine, go through the hub server on laptop: name the one that is silent. */
+    private fun unreachableMessage(request: Request): String {
+        val viaHub = request.url.host == runCatching { baseUrl(config.hub).host }.getOrNull()
+        return if (viaHub && (machine != FileMachine.Laptop)) "Can't reach the hub server on laptop. Check that it's online."
+            else offlineMessage(machine)
+    }
+
     suspend fun findFiles(query: String, tzOffsetMinutes: Int): FindResult =
         execute(find(query, tzOffsetMinutes), finderClient) { parseFind(it.bodyOrThrow().string()) }
 
     companion object {
-        /** Sonnet gets up to 60 s on the server, plus listing the machine first. */
+        /** An answer takes 2 to 5 s; the server gives up on Sonnet after 60 s, plus listing the machine first. */
         val finderClient: OkHttpClient by lazy {
             HubApi.client.newBuilder().readTimeout(100, TimeUnit.SECONDS).callTimeout(110, TimeUnit.SECONDS).build()
         }
@@ -130,23 +141,38 @@ internal class MachineFiles(val config: HubConfig, val machine: FileMachine) {
 
 internal fun offlineMessage(machine: FileMachine) = "Can't reach ${machine.label}. Check that it's online."
 
+/** The server's own `{"error": ...}` as a sentence, or null when it is a code ("not_found") or not meant for people. */
+private fun serverSentence(detail: String): String? = detail.trim().takeIf { ' ' in it && it.length <= 240 && '<' !in it }
+    ?.replaceFirstChar { it.uppercase() }?.let { if (it.last() in ".!?") it else "$it." }
+
+/**
+ * What went wrong, for every machine: a friendly line for the known answers, else the server's own sentence, else one
+ * that says what to do. Never a bare HTTP code.
+ */
 internal fun filesErrorMessage(machine: FileMachine, code: Int, body: String?): String {
-    if (machine == FileMachine.Pc) return httpErrorMessage(code, body)
     val detail = body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }.orEmpty()
-    return when {
-        code == 401 -> "Access denied. Check the API token."
-        code == 403 && detail.contains("outside the shared folders") -> "That item isn't shared with the phone."
-        code == 403 -> "${machine.label} denied access to this item."
-        code == 404 && detail.contains("unknown machine") -> "Update the hub server to use ${machine.label}."
-        code == 404 -> "The requested item was not found."
-        code == 409 && detail.isNotBlank() -> detail.replaceFirstChar { it.uppercase() } + "."
-        code == 413 -> "The file is too large (2 GB max)."
-        code == 503 && detail.contains("drop folder") -> "The drop folder on ${machine.label} isn't set up yet."
-        code == 503 -> offlineMessage(machine)
-        code == 504 && detail.isNotBlank() -> detail.replaceFirstChar { it.uppercase() } + "."
-        code == 504 -> "${machine.label} took too long to answer."
-        code == 400 && detail.isNotBlank() -> "${machine.label} refused the request: $detail."
-        else -> "Server returned HTTP $code."
+    val sentence = serverSentence(detail)
+    return when (code) {
+        401 -> "Access denied. Check the API token."
+        403 -> if (detail.contains("outside the shared folders")) "That item isn't shared with the phone."
+            else "${machine.label} denied access to this item."
+        404 -> if (detail.contains("unknown machine")) "Update the hub server to use ${machine.label}."
+            else "That item isn't on ${machine.label} any more."
+        409 -> if (detail.contains("in use by")) "The file is in use by another program."
+            else sentence ?: "${machine.label} is busy with another request."
+        413 -> if (detail.contains("preview")) "The image is too large to preview." else "The file is too large (2 GB max)."
+        501, 502, 503, 504 -> when {
+            detail.contains("drop folder") -> "The drop folder on ${machine.label} isn't set up yet."
+            detail.contains("is not reachable") -> offlineMessage(machine)
+            detail.startsWith("the machine ") -> "${machine.label} ${detail.removePrefix("the machine ")}."
+            sentence != null -> sentence
+            code == 501 -> "${machine.label} needs an update before it can do this."
+            code == 503 -> offlineMessage(machine)
+            code == 504 -> "${machine.label} took too long to answer."
+            else -> "${machine.label} stopped answering. Try again."
+        }
+        400 -> if (detail.isNotBlank()) "${machine.label} refused the request: $detail." else "${machine.label} refused the request."
+        else -> sentence ?: "Something went wrong on ${machine.label}. Try again."
     }
 }
 

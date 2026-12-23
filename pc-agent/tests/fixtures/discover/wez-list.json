@@ -63,7 +63,7 @@
    "pixel_height": 980,
    "dpi": 96
   },
-  "title": "✳ Home Hub manual finish queue",
+  "title": "✳ Home Hub download queue",
   "cwd": "file:///C:/Users/User/Desktop",
   "cursor_x": 2,
   "cursor_y": 44,
@@ -72,7 +72,7 @@
   "left_col": 0,
   "top_row": 0,
   "tab_title": "",
-  "window_title": "✳ Home Hub manual finish queue",
+  "window_title": "✳ Home Hub download queue",
   "is_active": true,
   "is_zoomed": false,
   "tty_name": null

@@ -1238,6 +1238,21 @@ class ClaudeBoxModelTest {
         }
     }
 
+    /** 1.23.0: the PC closes a PC chat's tab and answers `stopped`; archiving it would be refused (409). */
+    @Test
+    fun anEndedPcChatIsNotArchivedAndLeavesTheTabs() {
+        val fake = FakeCBox().apply { two(); endState = CBoxState.Stopped; change("s2") { it.copy(source = CBoxSource.Computer, canEnd = true) } }
+        model(fake) { m ->
+            m.refresh()
+            m.select("c:s2")
+            m.endSession("s2").join()
+            assertEquals(listOf("end s2"), fake.calls.filter { it.startsWith("end") || it.startsWith("patch") })
+            assertEquals(listOf("c:s1"), m.ui.value.tabs.map { it.key })
+            assertEquals("Session ended", m.ui.value.notice?.text)
+            assertNull(m.ui.value.error)
+        }
+    }
+
     @Test
     fun aFailedEndShowsTheErrorAndNoNotice() {
         val fake = FakeCBox().apply { two(); endState = CBoxState.Archived }

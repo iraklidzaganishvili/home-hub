@@ -4,8 +4,9 @@
 //! Read side only. Every field is optional (Claude adds and drops fields between versions); a field of
 //! the wrong type reads as absent instead of losing the whole file. The `<pid>.<hash>.key` files next
 //! to them hold peer tokens and are never opened: only names ending in exactly `.json` are read.
-//! Files of dead pids linger, so [`alive`] checks the pid AND its creation time (`procStart`, a
-//! Windows FILETIME) against the live process table ([`ProcTable`], faked in tests).
+//! Files of dead pids linger, so [`alive`] checks the pid AND its creation time (`procStart`: a
+//! Windows FILETIME, or on Linux `/proc/<pid>/stat` field 22, start time in clock ticks since boot)
+//! against the live process table ([`ProcTable`], faked in tests).
 #![allow(dead_code)] // wired into sessions/routes in wave 2
 
 use std::collections::HashMap;
@@ -30,7 +31,8 @@ pub struct PidEntry {
     pub cwd: Option<String>,
     /// Unix ms.
     pub started_at: Option<u64>,
-    /// Process creation time as a Windows FILETIME (100 ns since 1601); a string in the file.
+    /// Process creation time: Windows FILETIME (100 ns since 1601); Linux `/proc/<pid>/stat` field 22
+    /// (clock ticks since boot). A string in the file.
     pub proc_start: Option<u64>,
     pub version: Option<String>,
     /// `interactive` | `bg`.
@@ -46,6 +48,8 @@ pub struct PidEntry {
     pub updated_at: Option<u64>,
     /// Unix ms.
     pub status_updated_at: Option<u64>,
+    /// Claude's message socket (`messagingSocketPath`, Linux: `/run/user/<uid>/cc-socks/<pid>.sock`).
+    pub messaging_socket: Option<String>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -83,6 +87,7 @@ pub fn parse(text: &str, file: &Path, config_dir: &Path) -> Option<PidEntry> {
         waiting_for: s(&v, "waitingFor"),
         updated_at: n(&v, "updatedAt"),
         status_updated_at: n(&v, "statusUpdatedAt"),
+        messaging_socket: s(&v, "messagingSocketPath"),
     })
 }
 
@@ -126,15 +131,15 @@ pub fn read_all(home: &Path) -> Vec<PidEntry> {
 pub struct ProcInfo {
     pub pid: u32,
     pub ppid: u32,
-    /// Executable file name, e.g. `claude.exe`.
+    /// Executable file name, e.g. `claude.exe` (Linux: `comm`, at most 15 bytes, e.g. `claude`).
     pub name: String,
 }
 
-/// The live process table (real: Toolhelp snapshot + GetProcessTimes; tests: a fake).
+/// The live process table (real: Toolhelp snapshot + GetProcessTimes, or `/proc` on Linux; tests: a fake).
 pub trait ProcTable {
     /// Every running process (pid, parent pid, exe name). Cheap: no handles opened.
     fn processes(&self) -> Vec<ProcInfo>;
-    /// The process's creation time as a FILETIME; None if gone or not queryable.
+    /// The process's creation time (FILETIME; Linux: stat field 22); None if gone, a zombie, or not queryable.
     fn created(&self, pid: u32) -> Option<u64>;
 }
 
@@ -154,8 +159,7 @@ pub fn alive(entry: &PidEntry, table: &HashMap<u32, &ProcInfo>, procs: &dyn Proc
     }
 }
 
-/// The real process table of this machine. Off Windows it is empty (computer sessions are a
-/// Windows feature; Linux tests use fakes).
+/// The real process table of this machine: Toolhelp on Windows, `/proc` on Linux, empty elsewhere.
 pub struct SystemProcs;
 
 #[cfg(windows)]
@@ -202,7 +206,79 @@ impl ProcTable for SystemProcs {
     }
 }
 
-#[cfg(not(windows))]
+/// The fields of one `/proc/<pid>/stat` line this module uses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stat {
+    pub pid: u32,
+    /// `comm`: the text between the FIRST `(` and the LAST `)` (it may hold spaces and `)`).
+    pub comm: String,
+    /// Field 3, e.g. `R`, `S`, `Z`.
+    pub state: char,
+    /// Field 4.
+    pub ppid: u32,
+    /// Field 22: start time in clock ticks since boot (= Claude's `procStart` on Linux).
+    pub start: u64,
+}
+
+/// Parse a `/proc/<pid>/stat` line. The fields after `comm` are counted from after the LAST `)`:
+/// comm is free text (`tmux: server`, or even `a) b`), so splitting the whole line on spaces
+/// misreads every field. None = not a stat line.
+pub fn parse_stat(line: &str) -> Option<Stat> {
+    let open = line.find('(')?;
+    let close = line.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let pid = line[..open].trim().parse().ok()?;
+    let comm = line[open + 1..close].to_string();
+    let rest: Vec<&str> = line[close + 1..].split_ascii_whitespace().collect();
+    // rest[0] = field 3 (state), rest[1] = field 4 (ppid), rest[19] = field 22 (starttime).
+    let mut st = rest.first()?.chars();
+    let state = st.next()?;
+    if st.next().is_some() {
+        return None;
+    }
+    Some(Stat { pid, comm, state, ppid: rest.get(1)?.parse().ok()?, start: rest.get(19)?.parse().ok()? })
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{Stat, parse_stat};
+    use std::path::Path;
+
+    /// `<proc>/<pid>/stat`, parsed; None if gone, unreadable, malformed, for another pid, or a
+    /// zombie / dead task (exited: not a live Claude, whatever its pid file says).
+    pub fn stat(proc: &Path, pid: u32) -> Option<Stat> {
+        let text = std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).ok()?;
+        let s = parse_stat(&text)?;
+        (s.pid == pid && !matches!(s.state, 'Z' | 'X' | 'x')).then_some(s)
+    }
+
+    /// Every live process under `<proc>` (only the all-digit entries: processes, not threads).
+    pub fn processes(proc: &Path) -> Vec<Stat> {
+        let Ok(rd) = std::fs::read_dir(proc) else { return Vec::new() };
+        let mut out: Vec<Stat> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().filter(|n| n.bytes().all(|b| b.is_ascii_digit()))?.parse().ok())
+            .filter(|pid| *pid != 0)
+            .filter_map(|pid| stat(proc, pid))
+            .collect();
+        out.sort_by_key(|s| s.pid);
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ProcTable for SystemProcs {
+    fn processes(&self) -> Vec<ProcInfo> {
+        linux::processes(Path::new("/proc")).into_iter().map(|s| ProcInfo { pid: s.pid, ppid: s.ppid, name: s.comm }).collect()
+    }
+    fn created(&self, pid: u32) -> Option<u64> {
+        linux::stat(Path::new("/proc"), pid).map(|s| s.start)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 impl ProcTable for SystemProcs {
     fn processes(&self) -> Vec<ProcInfo> {
         Vec::new()
@@ -238,4 +314,67 @@ pub fn transcript_path(home: &Path, entry: &PidEntry) -> Option<PathBuf> {
     }
     let own = entry.config_dir.join("projects").join(&slug).join(&file);
     Some(if own.is_file() { own } else { main })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_fields_are_counted_after_the_last_paren() {
+        // Measured on pc-arch: the tmux server's comm has a space.
+        let tmux = "385380 (tmux: server) S 1 385380 385380 0 -1 4194624 1 2 3 4 5 6 7 8 20 0 1 0 1238519 9 10";
+        let s = parse_stat(tmux).unwrap();
+        assert_eq!((s.pid, s.comm.as_str(), s.state, s.ppid, s.start), (385380, "tmux: server", 'S', 1, 1238519));
+        // A comm holding `) ` must not end comm early.
+        let odd = "42 (a) b) R 7 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555 1 2";
+        let s = parse_stat(odd).unwrap();
+        assert_eq!((s.pid, s.comm.as_str(), s.state, s.ppid, s.start), (42, "a) b", 'R', 7, 555));
+        // Truncated line: no field 22, so no start (never a guessed one).
+        assert_eq!(parse_stat("42 (x) R 7 42"), None);
+        assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[test]
+    fn messaging_socket_is_read() {
+        let e = parse(r#"{"pid":5,"procStart":"1413499","messagingSocketPath":"/run/user/1000/cc-socks/5.sock"}"#, Path::new("f"), Path::new("d")).unwrap();
+        assert_eq!(e.messaging_socket.as_deref(), Some("/run/user/1000/cc-socks/5.sock"));
+        assert_eq!(e.proc_start, Some(1413499));
+    }
+
+    /// A real child: `created()` is its stat field 22 (read independently, by plain field
+    /// position, which is safe for comm `sleep`), and `alive()` is false once it has exited, as a
+    /// zombie and after it is reaped, and for a pid file whose `procStart` is another start (a
+    /// recycled pid). This keeps posts away from a pid that is no longer that Claude.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_child_created_and_alive() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let field22: u64 = raw.split(' ').nth(21).unwrap().parse().unwrap();
+        let procs = SystemProcs;
+        assert_eq!(procs.created(pid), Some(field22));
+
+        let table = procs.processes();
+        let row = table.iter().find(|p| p.pid == pid).expect("child listed");
+        assert_eq!((row.ppid, row.name.as_str()), (std::process::id(), "sleep"));
+        let entry = PidEntry { pid: Some(pid), proc_start: Some(field22), ..Default::default() };
+        assert!(alive(&entry, &by_pid(&table), &procs));
+        let recycled = PidEntry { proc_start: Some(field22 + 1), ..entry.clone() };
+        assert!(!alive(&recycled, &by_pid(&table), &procs));
+
+        child.kill().unwrap();
+        // Not reaped yet: wait for the zombie state, then it must not count as alive.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| parse_stat(&t)).is_some_and(|s| s.state != 'Z') {
+            assert!(std::time::Instant::now() < deadline, "child never became a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(procs.created(pid), None);
+        assert!(!alive(&entry, &by_pid(&procs.processes()), &procs));
+        child.wait().unwrap();
+        assert_eq!(procs.created(pid), None);
+        assert!(!alive(&entry, &by_pid(&procs.processes()), &procs));
+    }
 }

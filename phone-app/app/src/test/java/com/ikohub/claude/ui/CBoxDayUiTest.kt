@@ -80,8 +80,8 @@ class CBoxDayUiTest {
     fun aZoneChangeRelabels() {
         show()
         assertEquals("22:40", label())
-        // Flying to Tbilisi: 23:00 NY on the 22nd is 08:00 on the 23rd there; the message (22:40 NY) is 07:40 today.
-        zone = ZoneId.of("Asia/Tbilisi")
+        // Flying to Dubai: 23:00 NY on the 22nd is 08:00 on the 23rd there; the message (22:40 NY) is 07:40 today.
+        zone = ZoneId.of("Asia/Dubai")
         rule.activity.sendBroadcast(Intent(Intent.ACTION_TIMEZONE_CHANGED))
         shadowOf(Looper.getMainLooper()).idle()
         rule.waitForIdle()

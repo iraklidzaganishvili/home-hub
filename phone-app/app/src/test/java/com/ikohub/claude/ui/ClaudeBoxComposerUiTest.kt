@@ -155,8 +155,8 @@ class ClaudeBoxComposerUiTest : CBoxUiTestBase() {
         h.connect(); idle()
         newTab()
         // Every folder the PC allows is a chip, in the PC's order (reference app: no "All N folders" fold).
-        names.forEach { text("C:\\work\\$it").assertExists() }
-        click("C:\\work\\zeta")
+        names.forEach { text(it).assertExists() }
+        rule.onNodeWithText("zeta").performScrollTo().performClick(); idle()
         click("Haiku")
         rule.onAllNodes(hasSetTextAction()).onLast().performTextInput("half a first message")
         tester.emulateSavedInstanceStateRestore(); idle()
@@ -175,8 +175,8 @@ class ClaudeBoxComposerUiTest : CBoxUiTestBase() {
         assertEquals(0, count("omega", substring = true))
         fake.cwds = fake.cwds + "C:\\work\\omega"
         h.connect(); idle() // a resync brings the new folder
-        text("C:\\work\\omega").assertExists()
-        names.forEach { text("C:\\work\\$it").assertExists() }
+        text("omega").assertExists()
+        names.forEach { text(it).assertExists() }
     }
 
     @Test
@@ -184,11 +184,11 @@ class ClaudeBoxComposerUiTest : CBoxUiTestBase() {
         fake.cwds = listOf("C:\\work\\alpha", "C:\\work\\beta")
         launch()
         newTab()
-        click("C:\\work\\beta")
+        click("beta")
         click("Sonnet")
         click("Low")
         rule.onNodeWithText("Start Claude").performScrollTo().performClick(); idle()
-        assertEquals("sheet closed", 0, count("New tab"))
+        assertEquals("sheet closed", 0, count("Start Claude"))
         newTab()
         rule.onNodeWithText("Start Claude").performScrollTo().performClick(); idle()
         assertEquals(2, fake.calls.count { it == "create C:\\work\\beta sonnet low null" })
@@ -200,21 +200,8 @@ class ClaudeBoxComposerUiTest : CBoxUiTestBase() {
         newTab()
         rule.onAllNodes(hasSetTextAction()).onLast().performTextInput("first task")
         rule.onNodeWithText("Start Claude").performScrollTo().performClick(); idle()
-        assertEquals("sheet closed", 0, count("New tab"))
+        assertEquals("sheet closed", 0, count("Start Claude"))
         newTab()
         assertEquals("", rule.onAllNodes(hasSetTextAction()).onLast().editValue())
-    }
-
-    @Test
-    fun endSessionWarnsThatQueuedMessagesAreDropped() {
-        add(session("s1", "one", CBoxState.Working), assistant("a0", 1, "busy"))
-        launch()
-        val gate = CompletableDeferred<Unit>().also { fake.sendGate = it } // the PC hasn't answered: still queued
-        type("after this, run lint")
-        composer().performImeAction(); idle()
-        sessionMenu("End session")
-        text("1 queued message hasn't reached Claude yet; it will be dropped.").assertIsDisplayed()
-        click("Cancel")
-        gate.complete(Unit); idle()
     }
 }

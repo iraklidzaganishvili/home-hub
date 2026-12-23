@@ -109,7 +109,7 @@ internal class UiFakeService : CBoxService {
     override suspend fun end(id: String): CBoxSession {
         if (!pcEnds) return super.end(id)
         check("end $id")
-        return change(id) { it.copy(state = CBoxState.Archived) }
+        return change(id) { it.copy(state = if (it.isComputer) CBoxState.Stopped else CBoxState.Archived) }
     }
 
     /** The `attachment_ids` of the last send. */
@@ -136,6 +136,13 @@ internal class UiFakeService : CBoxService {
         return com.ikohub.claude.CBoxSlashList(slashCommands ?: throw IOException("502"))
     }
 
+    /** R2 lazy route: `"<session>/<tool id>"` → the call in full (missing = 404 not_found). */
+    val toolDetails = mutableMapOf<String, com.ikohub.claude.CBoxToolDetail>()
+    override suspend fun tool(id: String, toolId: String): com.ikohub.claude.CBoxToolDetail {
+        check("tool $id $toolId")
+        return toolDetails["$id/$toolId"] ?: throw httpError(404, "not_found")
+    }
+
     override suspend fun interrupt(id: String) = check("interrupt $id").let { change(id) { it.copy(state = CBoxState.Idle) } }
     override suspend fun keys(id: String, keys: List<String>) = check("keys $id $keys").let { change(id) { it.copy(prompt = null, state = CBoxState.Working) } }
     /** Holds the next choose until completed (then cleared). */
@@ -147,6 +154,10 @@ internal class UiFakeService : CBoxService {
     override suspend fun close(id: String): CBoxSession? { check("close $id"); return closeReply(id) }
     override suspend fun resume(id: String) = check("resume $id").let { change(id) { it.copy(state = CBoxState.Starting) } }
     override suspend fun viewerAvailable(): Boolean? { check("health"); return viewer }
+
+    /** 1.10.1 `/cbox/usage` reply; null = an older pc-agent (404). Not recorded in [calls] (it polls). */
+    var usage: com.ikohub.claude.CBoxUsage? = null
+    override suspend fun usage(): com.ikohub.claude.CBoxUsage = usage ?: throw httpError(404, "not_found")
 
     override fun events(after: String?): Flow<CBoxStreamItem> = flow {
         check("events after=$after")

@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">Home Hub</string>
+    <string name="claude_usage_widget_description">Claude weekly usage</string>
+    <string name="talk_to_claude">Talk to Claude</string>
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>

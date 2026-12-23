@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.ikohub.ui.pressShape
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -43,6 +44,14 @@ internal enum class CBoxIcon {
     /** A window: Show on PC. */
     Window,
     ChevronLeft,
+    /** R2 footer keys: two sheets (Copy), three linked nodes (Share), a tick (Copied). */
+    Copy, Share, Check,
+    /** A padlock: a PC chat that is read-only on the phone. */
+    Lock,
+    /** R3 2.4: a circular arrow (the screen card's Refresh) and a picture (the attach menu's Photos & videos). */
+    Refresh, Photo,
+    /** A clipboard: the attach menu's Paste. */
+    Paste,
 }
 
 /** The three icon sizes of the Claude screen: inline (tabs, rows), key (status line, tab row), composer. */
@@ -77,12 +86,14 @@ internal fun CBoxRoundKey(
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    // 12-03: the press shows on the drawn circle, not on the square touch box around it.
+    val press = com.ikohub.ui.rememberPress()
     Box(modifier.sizeIn(minWidth = 44.dp, minHeight = 44.dp)
         .semantics { contentDescription = description; if (!enabled) disabled() }
-        .combinedClickable(enabled = enabled || onLongClick != null, role = Role.Button, onLongClickLabel = onLongClickLabel,
-            onLongClick = onLongClick, onClick = { if (enabled) onClick() }),
+        .combinedClickable(interactionSource = press, indication = null, enabled = enabled || onLongClick != null, role = Role.Button,
+            onLongClickLabel = onLongClickLabel, onLongClick = onLongClick, onClick = { if (enabled) onClick() }),
         contentAlignment = Alignment.Center) {
-        Box(Modifier.size(diameter).background(fill, CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(diameter).pressShape(press, CircleShape).background(fill, CircleShape), contentAlignment = Alignment.Center) {
             CBoxGlyph(icon, tint, iconSize)
         }
     }
@@ -148,6 +159,43 @@ private fun DrawScope.drawIcon(icon: CBoxIcon, tint: Color) {
         CBoxIcon.File -> {
             path(6f to 3.5f, 14f to 3.5f, 18.5f to 8f, 18.5f to 20.5f, 6f to 20.5f, close = true)
             path(14f to 3.5f, 14f to 8f, 18.5f to 8f)
+        }
+        CBoxIcon.Copy -> {
+            drawRoundRect(tint, topLeft = p(8.5f, 8.5f), size = Size(11.5f * u, 11.5f * u),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f * u), style = stroke)
+            path(15.5f to 5.5f, 15.5f to 4f, 4f to 4f, 4f to 15.5f, 5.5f to 15.5f)
+        }
+        CBoxIcon.Share -> {
+            drawCircle(tint, 2.4f * u, p(17.5f, 5.5f), style = stroke)
+            drawCircle(tint, 2.4f * u, p(6.5f, 12f), style = stroke)
+            drawCircle(tint, 2.4f * u, p(17.5f, 18.5f), style = stroke)
+            line(8.6f, 10.8f, 15.4f, 6.7f)
+            line(8.6f, 13.2f, 15.4f, 17.3f)
+        }
+        CBoxIcon.Check -> path(5f to 12.5f, 10f to 17.5f, 19f to 7f)
+        CBoxIcon.Lock -> {
+            drawRoundRect(tint, topLeft = p(5f, 10.5f), size = Size(14f * u, 10f * u),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f * u))
+            drawArc(tint, startAngle = 180f, sweepAngle = 180f, useCenter = false, topLeft = p(8f, 4f), size = Size(8f * u, 9f * u),
+                style = stroke)
+            line(8f, 8.5f, 8f, 10.5f); line(16f, 8.5f, 16f, 10.5f)
+        }
+        CBoxIcon.Refresh -> {
+            // A ring open at the top right, its arrow head pointing on round.
+            drawArc(tint, startAngle = -60f, sweepAngle = 300f, useCenter = false, topLeft = p(4.5f, 4.5f), size = Size(15f * u, 15f * u),
+                style = stroke)
+            path(14.5f to 3.2f, 18.6f to 5.6f, 15.6f to 9.2f)
+        }
+        CBoxIcon.Photo -> {
+            drawRoundRect(tint, topLeft = p(3f, 4.5f), size = Size(18f * u, 15f * u),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.5f * u), style = stroke)
+            drawCircle(tint, 1.8f * u, p(8.5f, 9.5f))
+            path(3.5f to 17f, 9f to 12.5f, 13f to 16f, 16f to 13.5f, 20.5f to 17.5f)
+        }
+        CBoxIcon.Paste -> {
+            path(8.5f to 5f, 5.5f to 5f, 5.5f to 20.5f, 18.5f to 20.5f, 18.5f to 5f, 15.5f to 5f)
+            drawRoundRect(tint, topLeft = p(8.5f, 3f), size = Size(7f * u, 4f * u),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.2f * u), style = stroke)
         }
     }
 }

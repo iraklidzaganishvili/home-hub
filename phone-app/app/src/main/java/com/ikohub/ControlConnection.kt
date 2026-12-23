@@ -9,6 +9,9 @@ import com.ikohub.control.AvcDecoder
 import com.ikohub.control.Fling
 import com.ikohub.control.MotionPacer
 import com.ikohub.control.CursorFeed
+import com.ikohub.control.PcPicture
+import com.ikohub.control.RemotePointer
+import com.ikohub.control.RemoteSource
 import com.ikohub.control.WheelAccumulator
 import java.io.IOException
 import java.net.InetAddress
@@ -59,6 +62,16 @@ internal fun lateWindow(drops: Int, renderedFps: Int, targetFps: Int): Boolean =
     drops >= 2 || renderedFps in 1 until targetFps * 6 / 10
 
 /**
+ * The rate a sample is judged against. An agent that sends only what changed streams far below [streamFps] while the PC
+ * is still, which is not lateness; a slow line ([rttMs] high) that lets few frames through is.
+ */
+internal fun expectedFps(streamFps: Int, receivedFps: Int, rttMs: Int?): Int =
+    if ((rttMs ?: 0) >= SlowRttMs) streamFps else minOf(streamFps, receivedFps)
+
+/** An answer from the PC this late is felt in every move of the cursor. */
+internal const val SlowRttMs = 150
+
+/**
  * Auto frame rate: starts at 60 and steps 60 -> 30 -> 24 when late samples persist (the caller reconnects at
  * the new rate), at most one step per 30 s, and back up a step after 60 s without a late sample.
  */
@@ -107,20 +120,25 @@ internal fun streamWanted(event: Lifecycle.Event, current: Boolean): Boolean = w
  */
 internal fun controlFailure(code: Int?, streamSettings: Boolean, t: Throwable?): IOException {
     if (code == 400 && streamSettings) return RejectedSettings(t)
-    val reason = when (code) {
-        401, 403 -> "Access denied. Check the API token."
-        409 -> "PC control is in use."
-        else -> "PC connection lost."
+    return when (code) {
+        401, 403 -> AccessDenied(t)
+        409 -> PcBusy(t)
+        null -> IOException("PC connection lost.", t)
+        else -> if (streamSettings) NoVideo("The PC sent no video.", t) else IOException("PC connection lost.", t)
     }
-    return IOException(reason, t)
 }
+
+/** Someone else is connected (HTTP 409); for some seconds after a lost connection that can be our own old socket. */
+internal class PcBusy(cause: Throwable? = null) : IOException("PC control is in use.", cause)
+internal class AccessDenied(cause: Throwable? = null) : IOException("Access denied. Check the API token.", cause)
+/** The PC answers but this kind of video does not work: the one reason to try JPEGs instead. */
+internal class NoVideo(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /** The agent turned the stream settings down (HTTP 400): a 1.8.2 agent only takes 24..60 fps. */
 internal class RejectedSettings(cause: Throwable?) : IOException("The PC refused these stream settings.", cause)
 internal data class VideoSize(val width: Int, val height: Int, val sourceWidth: Int, val sourceHeight: Int = height)
 internal data class VideoState(
     val size: VideoSize? = null,
-    val fps: Int = 0,
     /** The frame rate the agent says it streams (its metadata "fps"); 0 = not known yet. */
     val streamFps: Int = 0,
     val jpeg: Boolean = false,
@@ -130,7 +148,10 @@ internal data class VideoState(
     val statusCode: String? = null,
 )
 
-internal class ControlConnection(private val api: HubApi) {
+internal class ControlConnection(private val api: HubApi) : RemoteSource, RemotePointer {
+    private val shown = MutableStateFlow<PcPicture?>(null)
+    private val received = AtomicInteger()
+    private val rendered = AtomicInteger()
     private val frame = MutableStateFlow<Bitmap?>(null)
     private val video = MutableStateFlow(VideoState())
     private val cursors = CursorFeed()
@@ -149,14 +170,21 @@ internal class ControlConnection(private val api: HubApi) {
     private var lastFlingStep = 0L
     private var input: WebSocket? = null
 
-    val frames = frame.asStateFlow()
+    /** The picture on screen; it stays (as does [frames]) when the connection drops, until a new one replaces it. */
+    override val picture = shown.asStateFlow()
+    override val frames = frame.asStateFlow()
     val videoState = video.asStateFlow()
     /** The PC cursor to draw over the H.264 picture; null = hidden, or an older agent that draws it into the frames. */
-    val cursor = cursors.cursor
+    override val cursor = cursors.cursor
     val inputReady = inputOnline.asStateFlow()
     val inputRtt = ping.asStateFlow()
     /** Frames the H.264 decoder dropped or showed too late, since this connection was made (feeds Auto fps). */
     fun droppedFrames(): Int = drops.get()
+    fun receivedFrames(): Int = received.get()
+    fun shownFrames(): Int = rendered.get()
+
+    /** The video surface is gone, and the last frame with it. */
+    fun surfaceLost() { shown.update { it?.takeIf(PcPicture::jpeg) } }
 
     // These methods and runInput share the UI dispatcher.
     fun send(event: String): Boolean {
@@ -164,21 +192,21 @@ internal class ControlConnection(private val api: HubApi) {
         return event.toByteArray().size <= 8192 && socket.queueSize() < 16_384 && socket.send(event)
     }
 
-    fun moveBy(x: Int, y: Int) {
+    override fun moveBy(x: Int, y: Int) {
         if (input == null) return
         dx = (dx + x).coerceIn(-8192, 8192)
         dy = (dy + y).coerceIn(-8192, 8192)
         motion.trySend(Unit)
     }
 
-    fun moveTo(position: String) {
+    override fun moveTo(position: String) {
         if (input == null) return
         absolute = position
         motion.trySend(Unit)
     }
 
     /** Two-finger scroll in Windows wheel units (120 = one notch), coalesced with pointer motion. */
-    fun scrollBy(x: Float, y: Float) {
+    override fun scrollBy(x: Float, y: Float) {
         if (input == null) return
         fling.stop()
         wheel.add(x, y)
@@ -186,7 +214,7 @@ internal class ControlConnection(private val api: HubApi) {
     }
 
     /** Keep scrolling after the fingers lift; velocities in wheel units per second. */
-    fun fling(vx: Float, vy: Float) {
+    override fun fling(vx: Float, vy: Float) {
         if (input == null) return
         val speed = kotlin.math.sqrt(vx * vx + vy * vy)
         if (speed < Fling.StartSpeed) return
@@ -197,7 +225,7 @@ internal class ControlConnection(private val api: HubApi) {
         motion.trySend(Unit)
     }
 
-    fun stopFling() {
+    override fun stopFling() {
         fling.stop()
     }
 
@@ -227,7 +255,7 @@ internal class ControlConnection(private val api: HubApi) {
         fling.stop()
     }
 
-    fun sendButton(event: String, position: String? = null): Boolean {
+    override fun sendButton(event: String, position: String?): Boolean {
         if (position != null) {
             clearMove()
             if (!send(position)) return false
@@ -239,15 +267,13 @@ internal class ControlConnection(private val api: HubApi) {
         return send(event)
     }
 
-    fun doubleClick(position: String? = null): Boolean =
-        sendButton(JSONObject().put("t", "dbl").put("b", MouseButton.Left.code).toString(), position)
-
-    fun beginDrag(position: String?): Boolean {
+    override fun beginDrag(position: String?): Boolean {
+        endDrag()
         dragging = sendButton(InputEvent.down(MouseButton.Left), position)
         return dragging
     }
 
-    fun endDrag() {
+    override fun endDrag() {
         if (!dragging) return
         if (!sendButton(InputEvent.up(MouseButton.Left))) input?.cancel()
         dragging = false
@@ -307,21 +333,24 @@ internal class ControlConnection(private val api: HubApi) {
     suspend fun runVideo(quality: StreamQuality, surface: Surface): Unit = videoLock.withLock {
         try {
             if (!quality.jpeg) {
-                val result = attempt { videoSocket(quality, surface, jpeg = false) }
-                if (result.exceptionOrNull() is RejectedSettings && streamFps(quality.fps) < 24) {
+                var error = attempt { videoSocket(quality, surface, jpeg = false) }.exceptionOrNull()
+                if (error is RejectedSettings && streamFps(quality.fps) < 24) {
                     // An older agent: keep H.264 at its lowest rate instead of falling back to JPEG.
-                    attempt { videoSocket(quality.copy(fps = 24), surface, jpeg = false) }
+                    error = attempt { videoSocket(quality.copy(fps = 24), surface, jpeg = false) }.exceptionOrNull()
                 }
+                // Only video that can't work falls back; a lost line comes back as video.
+                if (error != null && error !is NoVideo && error !is RejectedSettings) throw error
                 delay(250)
             }
             videoSocket(quality, surface, jpeg = true)
         } finally {
-            frame.value = null
             video.value = VideoState()
         }
     }
 
-    private class VideoStream(val size: VideoSize, val decoder: AvcDecoder?)
+    private class VideoStream(val size: VideoSize, val decoder: AvcDecoder?) {
+        val picture = PcPicture(size.width, size.height, size.sourceWidth, size.sourceHeight, jpeg = decoder == null)
+    }
 
     private suspend fun videoSocket(
         quality: StreamQuality,
@@ -345,24 +374,22 @@ internal class ControlConnection(private val api: HubApi) {
                     if (dimensions?.has("status") == true) {
                         val message = dimensions.optString("message").take(160)
                         if (message.isNotBlank()) {
-                            frame.value = null
                             val code = dimensions.optString("status").take(32).ifBlank { null }
-                            video.update { it.copy(status = message, statusCode = code, showingFrame = false, fps = 0) }
+                            video.update { it.copy(status = message, statusCode = code, showingFrame = false) }
                         }
                         return
                     }
                     val w = dimensions?.optInt("w") ?: 0
                     val h = dimensions?.optInt("h") ?: 0
                     if (w <= 0 || h <= 0 || (!jpeg && dimensions?.optString("codec") != "h264")) {
-                        failure.complete(IOException("Invalid PC video metadata."))
+                        failure.complete(NoVideo("Invalid PC video metadata."))
                         return
                     }
                     val size = VideoSize(w, h, dimensions?.optInt("source_w", w) ?: w, dimensions?.optInt("source_h", h) ?: h)
                     if (size != streams.value?.size) {
                         val old = streams.value
-                        frame.value = null
                         val sent = dimensions?.optInt("fps", 0)?.takeIf { it in 1..240 } ?: if (jpeg) 24 else fps
-                        video.update { it.copy(size = size, showingFrame = false, fps = 0, streamFps = sent) }
+                        video.update { it.copy(size = size, showingFrame = false, streamFps = sent) }
                         streams.value = VideoStream(size, if (jpeg) null else AvcDecoder(sent) { drops.incrementAndGet() })
                         old?.decoder?.close()
                     }
@@ -371,18 +398,19 @@ internal class ControlConnection(private val api: HubApi) {
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     val stream = streams.value ?: return
                     if (video.value.status != null) video.update { it.copy(status = null, statusCode = null) }
+                    received.incrementAndGet()
                     if (stream.decoder == null) bitmaps.trySend(stream to bytes)
                     else stream.decoder.offer(bytes) { webSocket.send("keyframe") }
                 }
             })
             try {
-                val meter = FrameRate { fps ->
-                    video.update { if (it.status == null) it.copy(fps = fps) else it }
-                }
-                fun rendered() {
+                fun rendered(stream: VideoStream) {
                     if (video.value.status != null) return
+                    rendered.incrementAndGet()
+                    if (shown.value != stream.picture) shown.value = stream.picture
+                    if (video.value.showingFrame) return
+                    if (stream.decoder != null) frame.value = null
                     video.update { if (it.status == null && !it.showingFrame) it.copy(showingFrame = true) else it }
-                    meter.frame()
                 }
                 if (jpeg) {
                     launch {
@@ -392,7 +420,7 @@ internal class ControlConnection(private val api: HubApi) {
                                 BitmapFactory.decodeByteArray(data, 0, data.size)?.let {
                                     if (stream === streams.value && video.value.status == null) {
                                         frame.value = it
-                                        rendered()
+                                        rendered(stream)
                                     }
                                 }
                             }
@@ -404,13 +432,12 @@ internal class ControlConnection(private val api: HubApi) {
                             try {
                                 stream.decoder?.run(
                                     stream.size, surface, { socket.send("keyframe") },
-                                    { video.value.status != null },
-                                    { if (stream === streams.value) rendered() },
+                                    { if (stream === streams.value) rendered(stream) },
                                 )
                             } catch (error: Exception) {
                                 if (error is kotlinx.coroutines.CancellationException) throw error
                                 if (stream === streams.value) {
-                                    failure.complete(IOException("H.264 decoder unavailable.", error))
+                                    failure.complete(NoVideo("H.264 decoder unavailable.", error))
                                 }
                             }
                         }
@@ -420,7 +447,7 @@ internal class ControlConnection(private val api: HubApi) {
                     delay(7_000)
                     val state = video.value
                     if (state.status == null && (state.size == null || !jpeg && !state.showingFrame)) {
-                        failure.complete(IOException("PC video timed out."))
+                        failure.complete(NoVideo("PC video timed out."))
                     }
                 }
                 throw failure.await()
@@ -431,21 +458,6 @@ internal class ControlConnection(private val api: HubApi) {
                 streams.value?.decoder?.close()
             }
         }
-
-    private class FrameRate(private val update: (Int) -> Unit) {
-        private var start = SystemClock.elapsedRealtime()
-        private var frames = 0
-        fun frame() {
-            frames++
-            val now = SystemClock.elapsedRealtime()
-            val elapsed = now - start
-            if (elapsed >= 1_000) {
-                update((1000 * frames / elapsed).toInt())
-                frames = 0
-                start = now
-            }
-        }
-    }
 
     /** [streamSettings]: this socket carries stream settings (video), so a 400 means they were refused; the input socket has none. */
     private open class ConnectionListener(private val failure: CompletableDeferred<IOException>,

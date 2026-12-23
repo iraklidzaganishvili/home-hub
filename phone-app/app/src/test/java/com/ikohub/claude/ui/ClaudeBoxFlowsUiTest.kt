@@ -32,7 +32,7 @@ class ClaudeBoxFlowsUiTest : CBoxUiTestBase() {
         launch()
         newTab()
         // reference app layout: Folder chips, Model and Effort segments (defaults Opus / High), first message, Start Claude.
-        listOf("Folder", "Model", "Effort", "First message (optional)", "Opus", "Sonnet", "Haiku", "Low", "Med", "High", "Max")
+        listOf("Model", "Effort", "What should Claude do?", "Opus 5.6", "Opus 5.5", "Sonnet", "Haiku", "Low", "Med", "High", "Max")
             .forEach { text(it).assertExists() }
         assertEquals("no console entry", 0, count("Console"))
         click("Sonnet")
@@ -40,8 +40,8 @@ class ClaudeBoxFlowsUiTest : CBoxUiTestBase() {
         rule.onAllNodes(hasSetTextAction()).onLast().performTextInput("  hello there  ")
         rule.onNodeWithText("Start Claude").performScrollTo().performClick(); idle()
         assertTrue(fake.calls.toString(), "create C:\\Users\\User\\code sonnet medium hello there" in fake.calls)
-        assertEquals("sheet closed", 0, count("New tab"))
-        text("Claude is starting…").assertExists()
+        assertEquals("sheet closed", 0, count("Start Claude"))
+        text("Starting Claude…").assertExists() // R1 1.2: the status strip
         text("hello there").assertIsDisplayed() // local echo of the first message
     }
 
@@ -92,9 +92,9 @@ class ClaudeBoxFlowsUiTest : CBoxUiTestBase() {
         add(session("s1", "one", CBoxState.Working), user("u1", 1, "go"))
         launch()
         assertTabState("one", "working") // 1.8.1: on the chip (the status line folded into the top row's ⋮)
-        // 1.6.4 (reference app 0.10.1): Stop left the composer; Interrupt sits in the controls row next to ⋮.
+        // R1 1.2: Stop sits in the status strip above the composer (no Stop inside the composer itself).
         assertEquals(0, rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Stop Claude's reply")).fetchSemanticsNodes().size)
-        clickDesc("Interrupt")
+        clickDesc("Stop")
         assertTrue("interrupt s1" in fake.calls)
     }
 

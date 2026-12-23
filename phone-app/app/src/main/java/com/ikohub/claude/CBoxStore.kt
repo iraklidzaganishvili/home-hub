@@ -387,7 +387,9 @@ internal data class CBoxStore(
             else {
                 // Ordered by its own epoch (a delayed or replayed status never undoes newer REST state or a newer
                 // prompt); it carries no viewer health, so the global flag is left as it is.
-                val next = s.copy(state = event.state, activity = event.activity, prompt = event.prompt, epoch = event.epoch ?: s.epoch)
+                // pc-live: the status carries `live` (and its agent count); an older agent's status has none.
+                val next = s.copy(state = event.state, activity = event.activity, prompt = event.prompt, epoch = event.epoch ?: s.epoch,
+                    live = event.live, agentsRunning = event.live?.agentsRunning ?: s.agentsRunning)
                 if (isStale(next)) Step(this, false)
                 else Step(copy(sessions = sessions + (next.id to next), epochs = withEpoch(next)), false)
             }

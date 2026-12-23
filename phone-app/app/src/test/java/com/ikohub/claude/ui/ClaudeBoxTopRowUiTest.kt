@@ -39,19 +39,17 @@ class ClaudeBoxTopRowUiTest : CBoxUiTestBase() {
         fake.stream.trySend(null)
         idle()
         text("offline").assertIsDisplayed()
-        desc("Interrupt").assertIsDisplayed()
+        desc("Stop").assertIsDisplayed() // the raw screen has no status strip: Stop stays on the row
         desc("More").assertIsDisplayed()
         val title = text("fix grades").assertIsDisplayed().getBoundsInRoot()
         val w = title.right - title.left
         assertTrue("title width $w", w >= 40.dp)
-        // Show on PC moved into ⋮ rather than squeeze the name; it still works from there.
-        assertEquals(0, descCount("Show on PC"))
-        // Back to chat and the tree went into ⋮ as well (Interrupt and ⋮ stay on the row).
-        assertEquals(0, descCount("Back to chat"))
+        // "offline" stands under the name now, so the keys keep their place on the row.
+        desc("Back to chat").assertIsDisplayed()
         clickDesc("More")
-        text("Back to chat").assertIsDisplayed()
-        text("Agent tree", substring = true).assertIsDisplayed()
-        click("Show on PC")
+        text("Agents", substring = true).assertIsDisplayed()
+        androidx.test.espresso.Espresso.pressBack(); idle()
+        clickDesc("Show on PC")
         assertTrue(fake.calls.toString(), fake.calls.any { it.contains("show") })
     }
 
@@ -63,8 +61,6 @@ class ClaudeBoxTopRowUiTest : CBoxUiTestBase() {
         rule.setContent { Box(Modifier.width(600.dp)) { h.Content() } }
         h.connect()
         idle()
-        for (d in listOf("Show on PC", "Interrupt", "More")) desc(d).assertIsDisplayed()
-        assertEquals(1, rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Agent tree", substring = true), useUnmergedTree = true)
-            .fetchSemanticsNodes().size)
+        for (d in listOf("Show on PC", "More")) desc(d).assertIsDisplayed()
     }
 }

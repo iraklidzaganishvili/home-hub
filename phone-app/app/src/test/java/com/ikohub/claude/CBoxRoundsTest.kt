@@ -48,14 +48,14 @@ class CBoxRoundsTest {
         assertEquals("Yesterday 9:05 AM", roundTimeLabel(at(2026, 11, 22, 9, 5), d))
     }
 
-    /** Review P3: the date and the time come from the same zone (a message at 23:30 NY is "Yesterday" in Tbilisi's terms only by its own zone). */
+    /** Review P3: the date and the time come from the same zone (a message at 23:30 NY is "Yesterday" in Dubai's terms only by its own zone). */
     @Test
     fun dateAndTimeUseOneZone() {
-        val tbilisi = ZoneId.of("Asia/Tbilisi")
-        val d = day(at(2026, 11, 23, 12, 0, tbilisi), z = tbilisi)
-        // 22:40 in Tbilisi on the 22nd.
-        assertEquals("Yesterday 22:40", roundTimeLabel(at(2026, 11, 22, 22, 40, tbilisi), d))
-        // 23:30 New York on the 22nd = 08:30 on the 23rd in Tbilisi: today.
+        val dubai = ZoneId.of("Asia/Dubai")
+        val d = day(at(2026, 11, 23, 12, 0, dubai), z = dubai)
+        // 22:40 in Dubai on the 22nd.
+        assertEquals("Yesterday 22:40", roundTimeLabel(at(2026, 11, 22, 22, 40, dubai), d))
+        // 23:30 New York on the 22nd = 08:30 on the 23rd in Dubai: today.
         assertEquals("08:30", roundTimeLabel(at(2026, 11, 22, 23, 30), d))
     }
 
@@ -76,15 +76,14 @@ class CBoxRoundsTest {
     }
 
     @Test
-    fun theRowMovesShowOnPcFirstThenTheTree() {
-        val all = listOf(TopKey.Back, TopKey.Tree, TopKey.Show, TopKey.Interrupt, TopKey.More)
-        assertEquals(emptySet<TopKey>(), topRowOverflow(600.dp, 0.dp, all))
-        // 360 dp, no chip: 360 - 8 - 5×48 = 112 < 136 → Show moves (160).
-        assertEquals(setOf(TopKey.Show), topRowOverflow(360.dp, 0.dp, all))
-        // A 90 dp offline chip as well: Show, Tree and Back move (360 - 90 - 8 - 96 = 166).
-        assertEquals(setOf(TopKey.Show, TopKey.Tree, TopKey.Back), topRowOverflow(360.dp, 90.dp, all))
-        // Interrupt and ⋮ never move, even when nothing fits.
-        assertEquals(setOf(TopKey.Show, TopKey.Tree, TopKey.Back), topRowOverflow(100.dp, 0.dp, all))
-        assertEquals(setOf(TopKey.Tree), topRowOverflow(200.dp, 0.dp, listOf(TopKey.Tree, TopKey.More)))
+    fun theRowMovesShowOnPcFirstThenBack() {
+        // R1 1.2: Stop left the row for the status strip; 12-06: the Agents key left it for the strip too.
+        val all = listOf(TopKey.Back, TopKey.Show, TopKey.More)
+        // 360 dp, no chip: 360 - 8 - 3×48 = 208 ≥ 136 → everything stays.
+        assertEquals(emptySet<TopKey>(), topRowOverflow(360.dp, 0.dp, all))
+        // A 120 dp offline chip as well: Show moves (360 - 120 - 8 - 96 = 136).
+        assertEquals(setOf(TopKey.Show), topRowOverflow(360.dp, 120.dp, all))
+        // ⋮ never moves, even when nothing fits.
+        assertEquals(setOf(TopKey.Show, TopKey.Back), topRowOverflow(100.dp, 0.dp, all))
     }
 }

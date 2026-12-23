@@ -7,8 +7,9 @@
 //!
 //! Reads return a record only while its Claude process is alive: the pid's creation time must equal
 //! the record's `proc_start`. A record without `proc_start` is never returned, so a post can never go
-//! to a recycled pid. The dir is `%LOCALAPPDATA%\home-hub\sessions` (or `$HOME_HUB_REGISTRY_DIR`), made
-//! with a protected DACL (SYSTEM, Administrators, owner): the files hold tokens.
+//! to a recycled pid. The dir is `<state_base>\home-hub\sessions` (or `$HOME_HUB_REGISTRY_DIR`), made
+//! with a protected DACL (SYSTEM, Administrators, owner) on Windows, mode 0700 elsewhere: the files
+//! hold tokens.
 
 use super::pidfile::{ProcTable, valid_session_id};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,12 @@ pub struct HookRecord {
     pub mux_pid: Option<u32>,
     #[serde(default)]
     pub mux_created: Option<u64>,
+    /// `TMUX_PANE` (`%N` -> N) when the chat runs in tmux; None when unset or not `%` + digits.
+    #[serde(default)]
+    pub tmux_pane: Option<u64>,
+    /// The tmux server pid: the pid field of `TMUX` (`<socket>,<pid>,<session>`); None when unset or malformed.
+    #[serde(default)]
+    pub tmux_server: Option<u32>,
 }
 
 impl HookRecord {
@@ -85,7 +92,7 @@ pub struct HookRegistry {
     dir: PathBuf,
 }
 
-/// `$HOME_HUB_REGISTRY_DIR` when absolute, else `%LOCALAPPDATA%\home-hub\sessions`.
+/// `$HOME_HUB_REGISTRY_DIR` when absolute, else `<state_base>\home-hub\sessions`.
 pub fn dir_from(env_dir: Option<std::ffi::OsString>, local: Option<std::ffi::OsString>) -> Option<PathBuf> {
     env_dir
         .map(PathBuf::from)
@@ -94,7 +101,25 @@ pub fn dir_from(env_dir: Option<std::ffi::OsString>, local: Option<std::ffi::OsS
 }
 
 pub fn default_dir() -> Option<PathBuf> {
-    dir_from(std::env::var_os(DIR_ENV), std::env::var_os("LOCALAPPDATA"))
+    dir_from(std::env::var_os(DIR_ENV), state_base())
+}
+
+/// The dir that holds `home-hub\{sessions,events,cbox}`: `%LOCALAPPDATA%` on Windows; elsewhere
+/// `$XDG_STATE_HOME`, else `$HOME/.local/state`. The hooks run in the user's Claude and the agent's user unit
+/// has the same `HOME`, so both sides find the same dirs.
+pub fn state_base() -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    return std::env::var_os("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    return state_base_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"));
+}
+
+/// Unix `state_base` from its env: only absolute paths count (the XDG spec says to ignore a relative
+/// `XDG_STATE_HOME`; a relative one would land the token files under the hook's cwd).
+#[cfg(not(windows))]
+pub fn state_base_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let abs = |v: Option<std::ffi::OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    abs(xdg).or_else(|| abs(home).map(|h| h.join(".local").join("state"))).map(PathBuf::into_os_string)
 }
 
 impl HookRegistry {
@@ -186,7 +211,7 @@ impl HookRegistry {
 /// Create `dir` (and its parents) if missing; the leaf gets a protected DACL on Windows. An existing
 /// dir is left as it is.
 #[cfg(windows)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use windows::Win32::Foundation::{BOOL, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -224,7 +249,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if dir.is_dir() {
         return Ok(());

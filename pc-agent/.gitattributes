@@ -1,0 +1,4 @@
+# Tests compare these byte-for-byte, and the hook is embedded (include_str!) and installed as-is:
+# keep them LF on Windows checkouts with core.autocrlf=true too.
+tests/fixtures/** eol=lf
+src/**/*.lua text eol=lf

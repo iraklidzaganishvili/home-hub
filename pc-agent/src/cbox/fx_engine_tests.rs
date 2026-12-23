@@ -1,4 +1,4 @@
-// 1.9.0 review fixes (Codex review of the engine, reports/rv/codex-pc.md): never type a message
+// 1.9.0 review fixes (Codex review of the engine): never type a message
 // twice, never type into a draft the user left in Claude's input box. A child of `sessions::tests` (by
 // `include!`), so it uses that module's fixtures and the fake claude (tests/fixtures/cbox/fake/claude.py).
 
@@ -55,7 +55,7 @@ fn fx1_a_retry_of_an_unconfirmed_copy_is_typed_only_when_the_transcript_proves_i
         rt.outbox.retain(|e| e.client_id != "u-1");
         rt.outbox.push(Outgoing { client_id: "u-1".into(), text: "maybe words".into(), delivery: "failed",
                                   error: Some("unconfirmed".into()), created: now - 40.0, changed: now - 20.0, floor: 0,
-                                  floor_sid, matched: None, resubmit: false, typed: now - 30.0, tries: 0, retry_of: 0.0 });
+                                  floor_sid, matched: None, resubmit: false, typed: now - 30.0, tries: 0, retry_of: 0.0, posted: false, byte_floor: 0 });
     };
     // 1. Its transcript is unknown (could not be read when it was typed).
     plant(None);

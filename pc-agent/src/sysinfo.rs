@@ -1,4 +1,5 @@
 //! `GET /api/sysinfo`: a cheap, read-only snapshot of pc for the app's Machines tab.
+//! Below: Windows, and the shared answer; Linux collects in `sysinfo/linux.rs`.
 //!
 //! User-mode Win32 queries only (no WMI, no admin, no new crates). CPU % comes from the
 //! delta against the previous call, so a phone polling every few seconds gets a real
@@ -12,6 +13,9 @@ use std::{
 };
 
 use serde_json::{Value, json};
+
+#[cfg(not(windows))]
+pub mod linux;
 
 pub const TTL: Duration = Duration::from_secs(2);
 pub const GPU_TTL: Duration = Duration::from_secs(15);

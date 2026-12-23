@@ -20,10 +20,11 @@ internal val EmptyFrame = Frame(0f, 0f, 0f, 0f)
 /**
  * Fits a [frameW] x [frameH] picture into a [canvasW] x [canvasH] canvas (letterboxed), scales it by [zoom]
  * around the canvas centre, then shifts it by ([shiftX], [shiftY]) clamped so no empty border shows while zoomed.
+ * [covered]: canvas pixels at the bottom hidden by the phone's keyboard; the picture may rise that much further.
  */
 internal fun fitFrame(
     canvasW: Float, canvasH: Float, frameW: Float, frameH: Float,
-    zoom: Float = 1f, shiftX: Float = 0f, shiftY: Float = 0f,
+    zoom: Float = 1f, shiftX: Float = 0f, shiftY: Float = 0f, covered: Float = 0f,
 ): Frame {
     if (canvasW <= 0f || canvasH <= 0f || frameW <= 0f || frameH <= 0f) return EmptyFrame
     val fit = min(canvasW / frameW, canvasH / frameH)
@@ -32,8 +33,16 @@ internal fun fitFrame(
     val maxX = ((w - canvasW) / 2).coerceAtLeast(0f)
     val maxY = ((h - canvasH) / 2).coerceAtLeast(0f)
     val x = (canvasW - w) / 2 + shiftX.coerceIn(-maxX, maxX)
-    val y = (canvasH - h) / 2 + shiftY.coerceIn(-maxY, maxY)
+    val hidden = ((canvasH + h) / 2 - maxY - (canvasH - covered)).coerceIn(0f, covered.coerceAtLeast(0f))
+    val y = (canvasH - h) / 2 + shiftY.coerceIn(-maxY - hidden, maxY)
     return Frame(x, y, w, h)
+}
+
+/** How far [value] must move to be inside [low]..[high]; 0 when it already is. */
+internal fun intoRange(value: Float, low: Float, high: Float): Float = when {
+    value < low -> low - value
+    value > high -> high - value
+    else -> 0f
 }
 
 /** Canvas point -> 0..1 PC screen coordinates, or null when the point is on the letterbox (unless [clamp]). */

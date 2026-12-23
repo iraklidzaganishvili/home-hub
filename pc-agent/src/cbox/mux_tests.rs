@@ -3,7 +3,7 @@
 // A child of `sessions::tests` (by `include!`): its fixtures.
 
 use super::*;
-use crate::cbox::mux::{LaunchSpec, Mux, RunReport, TaskRunner, WORKSPACE};
+use crate::cbox::mux::{LaunchSpec, Mux, RunReport, SPARE_WORKSPACE, TaskRunner, WORKSPACE};
 use crate::cbox::pidfile::{ProcInfo, ProcTable};
 use crate::cbox::wezpane::{self, CliRunner, Pane};
 
@@ -39,6 +39,23 @@ fn pane_arg(args: &[&str]) -> Option<u64> {
     args.windows(2).find(|w| w[0] == "--pane-id").and_then(|w| w[1].parse().ok())
 }
 
+fn arg<'a>(args: &[&'a str], flag: &str) -> Option<&'a str> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1])
+}
+
+/// Where a spawn or move puts `pane`: `--window-id W` = that window (its workspace); `--new-window
+/// --workspace S` = a new window of S (Phone Chats' first window is 90, as the old fake had it).
+fn place(w: &World, args: &[&str], pane: u64) -> (u64, String) {
+    if let Some(win) = arg(args, "--window-id").and_then(|s| s.parse::<u64>().ok()) {
+        let ws = w.panes.iter().find(|p| p.window_id == win).map_or(WORKSPACE.to_owned(), |p| p.workspace.clone());
+        return (win, ws);
+    }
+    match arg(args, "--workspace") {
+        Some(ws) if ws != WORKSPACE => (900 + pane, ws.to_owned()),
+        _ => (90, WORKSPACE.to_owned()),
+    }
+}
+
 impl CliRunner for Sim {
     fn run(&self, _socket: &Path, args: &[&str]) -> std::result::Result<String, String> {
         wezpane::check_args(args)?;
@@ -55,7 +72,8 @@ impl CliRunner for Sim {
                 w.next_pane += 1;
                 w.next_pid += 1;
                 let (pane, pid) = (500 + w.next_pane, 4000 + w.next_pid);
-                w.panes.push(Pane { pane_id: pane, window_id: 90, tab_id: pane, workspace: WORKSPACE.into(), ..Default::default() });
+                let (window_id, workspace) = place(&w, args, pane);
+                w.panes.push(Pane { pane_id: pane, window_id, tab_id: pane, workspace, ..Default::default() });
                 w.procs.push((pid, "claude.exe".into(), 77 + pid as u64));
                 w.claude.insert(pane, pid);
                 if let Some(boot) = w.boot.clone() {
@@ -73,7 +91,14 @@ impl CliRunner for Sim {
                 }
                 Ok(String::new())
             }
-            "move-pane-to-new-tab" | "activate-pane" | "send-text" => Ok(String::new()),
+            "move-pane-to-new-tab" => {
+                let pane = pane_arg(args).unwrap();
+                let (window_id, workspace) = place(&w, args, pane);
+                let p = w.panes.iter_mut().find(|p| p.pane_id == pane).ok_or("no such pane")?;
+                (p.window_id, p.workspace) = (window_id, workspace);
+                Ok(String::new())
+            }
+            "activate-pane" | "send-text" => Ok(String::new()),
             "get-text" => Ok(pane_arg(args).and_then(|p| w.screens.get(&p).cloned()).unwrap_or_else(|| "Claude ready\n".into())),
             v => Err(format!("unexpected verb {v}")),
         }
@@ -153,8 +178,10 @@ struct MuxFx {
 }
 
 fn mux_for(sim: &Sim, mux_home: &Path, root: &Path) -> Arc<Mux> {
-    Mux::new(Arc::new(sim.clone()), mux_home.to_path_buf(), Arc::new(sim.clone()), Arc::new(sim.clone()), root.join("mux"),
-             PathBuf::from("C:\\x\\pc-agent.exe"), Arc::new(|_: &str| {}))
+    let mux = Mux::new(Arc::new(sim.clone()), mux_home.to_path_buf(), Arc::new(sim.clone()), Arc::new(sim.clone()), root.join("mux"),
+             PathBuf::from("C:\\x\\pc-agent.exe"), Arc::new(|_: &str| {}));
+    mux.set_gui_requests(root.join("wez-requests"));
+    mux
 }
 
 fn mux_fixture() -> MuxFx {
@@ -200,13 +227,18 @@ fn a_create_spawns_exactly_one_pane_show_moves_it_and_end_kills_only_it() {
     let spec = fx.sim.0.lock().unwrap().specs[0].clone();
     assert!(spec.env.iter().any(|(k, _)| k == hook::LAUNCH_ENV) && spec.env_remove.iter().any(|k| k == "CLAUDECODE"), "{spec:?}");
     assert!(!fx.f.root.join("mux").join(format!("{}-{}.json", pty_name(&id), m.inner().rt[&id].launch)).exists());
-    // Show on PC: moved into the user's window, then activated; nothing else.
+    // Show on PC: activated where it is (never moved), the user's GUI asked to switch to Phone Chats.
     m.viewer_available.store(true, Ordering::SeqCst);
-    m.show(&id).unwrap();
-    let moved = fx.sim.verbs("move-pane-to-new-tab");
-    assert_eq!(moved.len(), 1);
-    assert_eq!(moved[0][2..], ["move-pane-to-new-tab", "--pane-id", "501", "--window-id", "3"]);
-    assert_eq!(fx.sim.verbs("activate-pane")[0][2..], ["activate-pane", "--pane-id", "501"]);
+    let (stop, hook) = crate::cbox::mux::tests::gui_hook(fx.f.root.join("wez-requests"), r#"{"ok":true,"switched":true}"#);
+    let shown = m.show(&id);
+    stop.store(true, Ordering::SeqCst);
+    let seen = hook.join().unwrap();
+    shown.unwrap();
+    assert_eq!(seen.len(), 1, "one workspace switch asked of the GUI");
+    assert!(fx.sim.verbs("move-pane-to-new-tab").is_empty(), "never moved");
+    let activated = fx.sim.verbs("activate-pane");
+    assert_eq!(activated.len(), 2);
+    assert!(activated.iter().all(|c| c[2..] == ["activate-pane", "--pane-id", "501"]));
     assert_eq!(m.get(&id).unwrap()["window"], true);
     // End: that pane is killed (its Claude with it), nothing else.
     m.end(&id).unwrap();
@@ -406,9 +438,8 @@ fn close_types_exit_only_into_an_empty_box_else_kills_the_pane() {
 
 // A second spawn would start a second Claude for one chat: a Default create takes the warm spare's
 // pane as it is.
-#[test]
-fn a_create_adopts_the_warm_spare_pane_without_a_second_spawn() {
-    let fx = mux_fixture_tuned(|c| c.prewarm = true);
+/// A prewarm fixture's spare, started and ready (its id).
+fn ready_spare(fx: &MuxFx) -> String {
     let m = &fx.f.manager;
     fx.sim.0.lock().unwrap().boot = Some(idle_screen(""));
     m.touch();
@@ -430,6 +461,92 @@ fn a_create_adopts_the_warm_spare_pane_without_a_second_spawn() {
         m.inner().warm.spare.as_ref().is_some_and(|s| s.ready_at > 0.0)
     });
     assert!(ready, "{}", fx.f.screen(&spare));
+    spare
+}
+
+fn pane_at(fx: &MuxFx, pane: u64) -> Option<Pane> {
+    fx.sim.0.lock().unwrap().panes.iter().find(|p| p.pane_id == pane).cloned()
+}
+
+// the user 12-03: the warm spare waits as a tab of the Phone Chats window, next to the chats (not in a
+// workspace of its own), and the create that takes it is that same pane, its Claude running on:
+// nothing moved, never killed, never a second Claude, the user's tab untouched.
+#[test]
+fn the_spare_waits_as_a_tab_of_the_phone_chats_window_and_its_create_moves_nothing() {
+    let fx = mux_fixture_tuned(|c| c.prewarm = true);
+    let m = &fx.f.manager;
+    // Another chat's tab already makes up the Phone Chats window (90).
+    fx.sim.0.lock().unwrap().panes.push(Pane { pane_id: 170, window_id: 90, tab_id: 170, workspace: WORKSPACE.into(), ..Default::default() });
+    let spare = ready_spare(&fx);
+    let spawns = fx.sim.verbs("spawn");
+    assert_eq!(spawns.len(), 1);
+    assert!(spawns[0].windows(2).any(|w| w == ["--window-id", "90"]), "{:?}", spawns[0]);
+    assert_eq!(pane_at(&fx, 501).unwrap().workspace, WORKSPACE, "a tab of the Phone Chats window");
+    let id = create(&fx);
+    assert_eq!(id, spare);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(fx.sim.verbs("move-pane-to-new-tab").is_empty(), "already in Phone Chats: nothing moved");
+    assert_eq!(pane_at(&fx, 501).unwrap().workspace, WORKSPACE);
+    assert_eq!(m.host.pane_of(&pty_name(&id)), Some(501), "the same pane");
+    assert_eq!((fx.sim.verbs("spawn").len(), fx.sim.kills_of(501)), (1, 0), "no second Claude, the spare's not killed");
+    assert!(fx.sim.never_touched_user());
+    m.host.kill_all_local();
+}
+
+// A move names a pane by id, and ids are reused across mux runs: only a pane still listed in the
+// run it was launched under is ever moved; one already in Phone Chats is left alone; with no
+// Phone Chats window the pane gets a new one there (never the user's window).
+#[test]
+fn a_move_into_phone_chats_takes_only_a_listed_pane_of_its_own_mux_run() {
+    let fx = mux_fixture();
+    let mux = fx.f.manager.mux().unwrap();
+    let generation = mux.generation().unwrap();
+    {
+        let mut w = fx.sim.0.lock().unwrap();
+        w.panes.push(Pane { pane_id: 601, window_id: 961, tab_id: 601, workspace: SPARE_WORKSPACE.into(), ..Default::default() });
+        w.panes.push(Pane { pane_id: 602, window_id: 90, tab_id: 602, workspace: WORKSPACE.into(), ..Default::default() });
+    }
+    assert!(mux.move_to_chats(777, generation).is_err(), "not listed");
+    mux.move_to_chats(602, generation).unwrap();
+    assert!(fx.sim.verbs("move-pane-to-new-tab").is_empty(), "already there: nothing run");
+    fx.sim.0.lock().unwrap().panes.retain(|p| p.pane_id != 602);
+    mux.move_to_chats(601, generation).unwrap();
+    let moves = fx.sim.verbs("move-pane-to-new-tab");
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0][2..], ["move-pane-to-new-tab", "--pane-id", "601", "--new-window", "--workspace", WORKSPACE]);
+    fx.sim.restart_mux();
+    fx.sim.0.lock().unwrap().panes.push(Pane { pane_id: 601, window_id: 961, workspace: SPARE_WORKSPACE.into(), ..Default::default() });
+    assert!(mux.move_to_chats(601, generation).is_err(), "another mux run's pane 601");
+    assert_eq!(fx.sim.verbs("move-pane-to-new-tab").len(), 1, "nothing more moved");
+    assert!(fx.sim.never_touched_user());
+}
+
+// The phone list orders chats by `last_active`: stamped only when a turn started, it showed the
+// prompt's age, not that of Claude's last reply (times agent, 12-03).
+#[test]
+fn a_turn_end_stamps_last_active() {
+    let fx = mux_fixture();
+    let m = &fx.f.manager;
+    fx.sim.0.lock().unwrap().boot = Some(idle_screen(""));
+    let id = create(&fx);
+    fx.f.hook(&id, json!({"event": "SessionStart", "session_id": id}));
+    assert!(fx.f.tick_until(&id, "idle"), "{}", fx.f.state(&id));
+    fx.f.hook(&id, json!({"event": "UserPromptSubmit"}));
+    assert!(fx.f.tick_until(&id, "working"), "{}", fx.f.state(&id));
+    let started = m.get(&id).unwrap()["last_active"].as_f64().unwrap();
+    fx.f.advance(120);
+    fx.f.hook(&id, json!({"event": "Stop"}));
+    assert!(fx.f.tick_until(&id, "idle"), "{}", fx.f.state(&id));
+    let ended = m.get(&id).unwrap()["last_active"].as_f64().unwrap();
+    assert!(ended >= started + 120.0, "turn end not stamped: {started} -> {ended}");
+    m.host.kill_all_local();
+}
+
+#[test]
+fn a_create_adopts_the_warm_spare_pane_without_a_second_spawn() {
+    let fx = mux_fixture_tuned(|c| c.prewarm = true);
+    let m = &fx.f.manager;
+    let spare = ready_spare(&fx);
     assert_eq!(fx.sim.verbs("spawn").len(), 1);
     let id = create(&fx);
     assert_eq!(id, spare, "the spare became the chat");
@@ -489,7 +606,8 @@ fn a_mux_restart_resumes_the_users_own_chats_once_in_their_workspace() {
     }
     let spawns = fx.sim.verbs("spawn");
     assert_eq!(spawns.len(), 1, "{spawns:?}");
-    assert!(spawns[0].windows(2).any(|w| w == ["--workspace", crate::cbox::mux::OWN_WORKSPACE]), "{:?}", spawns[0]);
+    // A tab in the user's own window of his workspace (HUB_PANE's window 3), never a window of its own.
+    assert!(spawns[0].windows(2).any(|w| w == ["--window-id", "3"]) && !spawns[0].contains(&"--new-window".to_string()), "{:?}", spawns[0]);
     let spec = fx.sim.0.lock().unwrap().specs[0].clone();
     assert_eq!(spec.argv, vec![m.conf.claude_exe.to_string_lossy().into_owned(), "--resume".into(), "own-lost-1".into()]);
     assert_eq!(spec.cwd, cwd);

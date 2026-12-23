@@ -81,6 +81,31 @@ fn a_default_create_adopts_the_ready_spare_and_is_idle_on_the_next_tick() {
 }
 
 #[test]
+fn a_spare_used_on_the_pc_is_listed_by_itself_and_never_adopted_or_dropped() {
+    let f = warm_fixture();
+    let m = &f.manager;
+    let home = f.home.to_string_lossy().into_owned();
+    m.touch();
+    let spare = warm_up(&f);
+    let cursor = m.bus.cursor();
+    // the user typed into its tab on the PC: Claude wrote the transcript.
+    let transcript = m.conf.projects_dir().join(cwd_slug(&home)).join(format!("{spare}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    // A create in between takes no used spare.
+    let other = m.create(&json!({"cwd": home, "model": "opus"})).unwrap()["session"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(other, spare);
+    m.tick();
+    let listed: Vec<String> = m.sessions(false).unwrap().iter().filter_map(|s| s["id"].as_str().map(str::to_owned)).collect();
+    assert!(listed.contains(&spare), "the used spare is listed: {listed:?}");
+    assert!(spare_id(&f).is_none_or(|s| s != spare), "out of the spare slot");
+    let events = m.bus.since(Some(&cursor)).0.unwrap();
+    assert!(events.iter().any(|(_, kind, data)| kind == "session" && data.contains(&spare)), "published");
+    assert!(cb_procs(&f).contains(&pty_name(&spare)), "its Claude keeps running");
+    m.host.kill_all();
+}
+
+#[test]
 fn a_first_message_goes_into_the_adopted_spare_at_once() {
     let f = warm_fixture();
     let m = &f.manager;

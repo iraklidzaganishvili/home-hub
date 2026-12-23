@@ -262,9 +262,10 @@ impl Cbox {
         }
         // Where chats run (WP-C): panes in the user's WezTerm mux (Windows default) or the in-process ConPTY.
         let hosting = settings.hosting();
-        // Show on PC: a tab in the user's own WezTerm through the hook their .wezterm.lua loads (the live agent
-        // keeps it current; the test agent leaves it alone). Mux hosting shows the chat's own pane: no hook.
-        if cfg!(windows) && !test_mode && hosting == cbox::routes::Hosting::ConPty {
+        // Show on PC goes through the hook his .wezterm.lua loads (the live agent keeps it current; the
+        // test agent leaves it alone): ConPTY hosting opens a viewer tab with it, mux hosting has it
+        // switch his window to the chat's workspace.
+        if cfg!(windows) && !test_mode {
             match cbox::viewer::install_hook(runtime) {
                 Ok(true) => log("WezTerm hook written"),
                 Ok(false) => {}
@@ -272,6 +273,7 @@ impl Cbox {
             }
         }
         let requests = runtime.join(cbox::viewer::REQUEST_DIR);
+        let gui_requests = requests.clone();
         // The opener waits for the broker (the manager's tickets: outcomes, attached PC viewers): set once the
         // manager exists.
         let shown: Arc<OnceLock<std::sync::Weak<Manager>>> = Arc::default();
@@ -308,6 +310,8 @@ impl Cbox {
             if !test_mode && let Some(dir) = cbox::registry::default_dir() {
                 mux.set_records(Arc::new(cbox::registry::HookRegistry::new(dir)));
             }
+            // Show on PC has the hook in the user's GUI switch his window to a chat's workspace.
+            mux.set_gui_requests(gui_requests);
             manager.set_mux(mux.clone());
             log("Claude box chats run in the WezTerm mux");
             mux
@@ -375,6 +379,17 @@ impl Cbox {
             }
             computer
         });
+        // Live state from Claude's hook event logs (cbox.json `live`, default on): read only; the
+        // hooks (`install-hook`) write them. Off = the pid-file / screen derivation alone.
+        if enabled && settings.live() {
+            if let Some(dir) = cbox::live::events_dir() {
+                manager.set_live(dir.clone());
+                if let Some(computer) = &computer {
+                    computer.set_live(dir.clone());
+                }
+                log(&format!("Claude box live state reads hook event logs in {}", dir.display()));
+            }
+        }
         // Delivery through Claude's inbox (cbox.json `delivery`, default inbox): phone and PC chats with
         // a live SessionStart hook record get messages posted, never typed; no record = typed as before.
         if enabled && settings.delivery() == cbox::routes::Delivery::Inbox {

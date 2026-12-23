@@ -126,14 +126,17 @@ class ClaudeBoxMicAttachUiTest : CBoxUiTestBase() {
         assertTrue(started.intent.action, started.intent.action in setOf(MediaStore.ACTION_PICK_IMAGES, Intent.ACTION_OPEN_DOCUMENT,
             "androidx.activity.result.contract.action.PICK_IMAGES"))
         shadowOf(activity).receiveResult(started.intent, Activity.RESULT_OK, Intent().setData(uri))
-        rule.waitUntil(5_000) { count("tap to retry", substring = true) == 1 }
-        assertEquals(rule.onNodeWithText("tap to retry", substring = true, useUnmergedTree = true).textValue(), 1, uploads.get())
-        rule.onNodeWithText("tap to retry", substring = true, useUnmergedTree = true).performClick()
+        // R3 2.4: the failed chip has its own Retry key and the dimmed send key's reason says why.
+        val retry = androidx.compose.ui.test.hasContentDescription("Retry the upload", substring = true)
+        rule.waitUntil(5_000) { rule.onAllNodes(retry).fetchSemanticsNodes().size == 1 }
+        assertEquals(1, uploads.get())
+        text("1 file failed — Retry or remove it").assertExists()
+        rule.onNode(retry).performClick()
         rule.waitUntil(5_000) {
             uploads.get() == 2 && rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Send")).fetchSemanticsNodes().isNotEmpty()
         }
         idle()
-        assertEquals(0, count("tap to retry", substring = true))
+        assertEquals(0, rule.onAllNodes(retry).fetchSemanticsNodes().size)
         sendKey().assertIsEnabled()
     }
 

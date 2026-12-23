@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.animation.AnimatedVisibility
+import com.ikohub.ui.kit.HubMotion
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -42,11 +43,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.drop
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.ikohub.ui.pressShape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -68,7 +73,6 @@ private sealed interface ChatRow {
     data class Msg(val m: CBoxMessage, val round: Boolean = false) : ChatRow { override val key get() = "m:" + m.id }
     data class Tree(val turn: String, val nodes: List<CBoxNode>) : ChatRow { override val key get() = "t:$turn" }
     data class Orphans(val nodes: List<CBoxNode>) : ChatRow { override val key = "orphans" }
-    data class Activity(val text: String) : ChatRow { override val key = "activity" }
 }
 
 /**
@@ -79,7 +83,7 @@ private sealed interface ChatRow {
  * [onTerminal] opens the raw screen (the card's "Raw screen"); [onTree] opens the tree sheet ("+K more").
  */
 @Composable
-internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier: Modifier, model: ClaudeBoxModel,
+internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: () -> Double,modifier: Modifier, model: ClaudeBoxModel,
                           onTerminal: () -> Unit, onTree: () -> Unit,
                           onEditFiles: (List<CBoxFile>) -> Unit = {}, foreground: Boolean = true, day: CBoxDay = rememberCBoxDay()) {
     val messages = ui.store.messages(s.id)
@@ -89,8 +93,10 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
     val loadingOlder = "older:${s.id}" in ui.busy
     // A tab whose snapshot isn't complete (never opened, or invalidated by a reset/resync) fetches it when shown.
     LaunchedEffect(s.id, loaded) { if (!loaded) model.ensureLoaded(s.id) }
-    val activity = s.activity?.takeIf { s.state == CBoxState.Working && it.isNotBlank() }
-    val rows = remember(messages, tree, hasMore, activity) { chatRows(messages, tree, hasMore, activity) }
+    // R1 1.2: Claude's spinner line left the list for the pinned status strip (it scrolled away with the chat).
+    val rows = remember(messages, tree, hasMore) { chatRows(messages, tree, hasMore) }
+    // 12-03: Copy / Share keys only under the newest finished reply; older ones offer them on a long-press.
+    val latestReply = messages.lastOrNull { !it.isUser && it.status != CBoxMessage.Status.Streaming }?.id
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val nearPx = with(LocalDensity.current) { 80.dp.toPx() }
@@ -104,6 +110,20 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
     }
     // Switching to this tab starts at the bottom.
     LaunchedEffect(s.id) { if (rows.isNotEmpty()) list.toBottom(rows.lastIndex) }
+    // 1.11.2 (the user: a chat opened after a while didn't land at the bottom, or crawled there): the chat follows its end
+    // until the user scrolls away from it. Whenever the end moves off screen (the snapshot landing after the first jump, a
+    // reply growing, an image or table taking its height late) it goes back there, measured after layout, never
+    // while his finger or a fling moves the list. Back at the end (or "Latest") it follows again.
+    val latestRows by rememberUpdatedState(rows)
+    var follow by remember(s.id) { mutableStateOf(true) }
+    LaunchedEffect(s.id) {
+        // Only when a scroll ends (the first value is the list as the last chat left it).
+        snapshotFlow { list.isScrollInProgress }.drop(1).collect { moving -> if (!moving) follow = !list.canScrollForward || atBottom }
+    }
+    LaunchedEffect(s.id) {
+        snapshotFlow { follow && list.canScrollForward && !list.isScrollInProgress }
+            .collect { behind -> if (behind && latestRows.isNotEmpty()) list.toBottom(latestRows.lastIndex) }
+    }
     // Paging older messages keeps the user's place: the message that was first stays at the top of the screen.
     var anchor by remember(s.id) { mutableStateOf<String?>(null) }
     // The first message when the page was asked for: unchanged once loading ends = nothing came (failed / empty page).
@@ -124,22 +144,31 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
     // The newest bubble's delivery line (Sending… → Queued + why → gone) changes its height, so it counts too.
     val newest = messages.lastOrNull()
     val lastSeen = remember(s.id) { arrayOf(newest?.id) }
-    LaunchedEffect(CBoxStore.followKey(messages), activity != null, newest?.delivery, newest?.isLocal, newest?.hold, newest?.error) {
-        val info = list.layoutInfo
-        val near = info.visibleItemsInfo.lastOrNull()?.index?.let { it >= info.totalItemsCount - 3 } ?: true
+    // A reply's new tool row grows it too (R1 1.1).
+    val toolCount = messages.lastOrNull { !it.isUser }?.let { it.activity.size + it.blocks.size * 1_000 }
+    LaunchedEffect(CBoxStore.followKey(messages), toolCount, newest?.delivery, newest?.isLocal, newest?.hold, newest?.error) {
+        // 1.11.2: "following" is decided when the user's scroll ends ([follow]), not from a layout that may predate the
+        // rows this change added (a snapshot with many new messages read as "scrolled up" and stayed mid-chat).
         val mineArrived = newest?.isUser == true && newest.id != lastSeen[0]
         lastSeen[0] = newest?.id
-        if (rows.isNotEmpty() && (near || mineArrived)) list.toBottom(rows.lastIndex)
+        if (rows.isNotEmpty() && ((follow && !list.isScrollInProgress) || mineArrived)) list.toBottom(rows.lastIndex)
     }
     // The docked card never takes more than 60 % of the chat's height (keyboard up, short screens): past that it
     // scrolls, so its options and "Raw screen" stay reachable.
     BoxWithConstraints(modifier) {
     val cardMax = maxHeight * 0.6f
+    // R1 1.3: a prompt card may take more (its body well shrinks first, its options never): what the user approves matters
+    // more than the history above it, and 15 % of the list stays in view.
+    val promptMax = maxHeight * 0.85f
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().weight(1f)) {
+            val outputs = remember(s.id, model) { ToolOutputHost(s.id, model.toolOutputs) }
+            androidx.compose.runtime.CompositionLocalProvider(LocalToolOutputs provides outputs) {
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                items(rows, key = { it.key }) { row ->
+                verticalArrangement = Arrangement.spacedBy(CBoxSpace.xl)) {
+                items(rows, key = { it.key }, contentType = { it::class }) { row ->
+                    // New rows fade in; no placement glide, which would fight the list following a growing reply.
+                    Column(Modifier.animateItem(fadeInSpec = HubMotion.fade(), placementSpec = null, fadeOutSpec = null)) {
                     when (row) {
                         ChatRow.Empty -> ChatEmpty(s, loaded)
                         ChatRow.Older -> LoadOlderRow(loadingOlder, enabled = loaded) {
@@ -155,17 +184,25 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
                                     onRetry = { model.retry(s.id, m) },
                                     onEdit = { model.edit(s.id, m)?.let(onEditFiles) }, session = s)
                             } else {
-                                AssistantTurn(m)
+                                // Link down: the reply's last tool isn't known to be running any more (grey, R1 1.2).
+                                AssistantTurn(m, s.state.takeIf { ui.link == Link.Live }, latest = m.id == latestReply)
                             }
                         }
-                        is ChatRow.Tree -> AgentTree(row.nodes, now, ui.store.skew, fold = true, onMore = onTree)
-                        is ChatRow.Orphans -> AgentTree(row.nodes, now, ui.store.skew, fold = true, onMore = onTree)
-                        is ChatRow.Activity -> ActivityLine(row.text)
+                        is ChatRow.Tree -> AgentTree(row.nodes, now(), ui.store.skew, fold = true, onMore = onTree)
+                        is ChatRow.Orphans -> AgentTree(row.nodes, now(), ui.store.skew, fold = true, onMore = onTree)
+                    }
                     }
                 }
             }
-            if (!atBottom) ScrollToNewest(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
-                scope.launch { if (rows.isNotEmpty()) list.toBottom(rows.lastIndex) }
+            }
+            // R2 2.2: a filled pill at the list's bottom edge with a dot when something new arrived since the user scrolled up.
+            // It floats (a row of its own made the list and a docked card jump under the user's finger as it came and went).
+            val follow = CBoxStore.followKey(messages)
+            var seen by remember(s.id) { mutableStateOf(follow) }
+            LaunchedEffect(atBottom, follow) { if (atBottom) seen = follow }
+            androidx.compose.animation.AnimatedVisibility(!atBottom, Modifier.align(Alignment.BottomCenter).padding(bottom = CBoxSpace.xs),
+                enter = slideInVertically(HubMotion.move()) { it / 2 } + fadeIn(HubMotion.fade()), exit = slideOutVertically(HubMotion.move()) { it / 2 } + fadeOut(HubMotion.fadeOut())) {
+                ScrollToNewest(fresh = follow != seen) { scope.launch { if (rows.isNotEmpty()) list.toBottom(rows.lastIndex) } }
             }
         }
         val p = s.prompt
@@ -178,8 +215,12 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
             enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
             val card = p ?: lastCard[0].takeIf { s.state != CBoxState.Waiting }
             // The choice carries the revision of this card as drawn (a newer prompt can't be answered by it).
-            Box(Modifier.fillMaxWidth().heightIn(max = cardMax).verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
+            // R1 1.3: the screen card scrolls as a whole; the prompt card keeps its options in view and lets its body
+            // well give way instead (the deny option is never cut off by the composer).
+            val screen = card == null || card.options.isEmpty() || card.clipped
+            Box(Modifier.fillMaxWidth().heightIn(max = if (screen) cardMax else promptMax)
+                .then(if (screen) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                .padding(horizontal = 10.dp).padding(bottom = 4.dp)) {
                 val busy = chooseKey(s.id) in ui.busy
                 // A PC chat the user can't write to (tab not matched, or the PC's computer_send switch is off): cards read-only.
                 val cardsReadOnly = computerSendBlock(s, ui.store.computerSend) != null
@@ -193,7 +234,8 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
                 else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ui.cardErrors[s.id]?.let { Text(it, style = Term.small.copy(fontWeight = FontWeight.SemiBold), color = Term.failed) }
                     PromptCard(card, busy = busy, note = note, onChoose = { model.choose(s.id, card, it) },
-                        onTerminal = onTerminal.takeUnless { s.isComputer }, readOnly = cardsReadOnly)
+                        onTerminal = onTerminal.takeUnless { s.isComputer }, readOnly = cardsReadOnly,
+                        modifier = Modifier.weight(1f, fill = false))
                 }
             }
         }
@@ -209,7 +251,7 @@ internal fun Conversation(ui: ClaudeBoxUi, s: CBoxSession, now: Double, modifier
 @Composable
 private fun StoppedBar(busy: Boolean, onResume: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp)
-        .background(TermColors.raised, RoundedCornerShape(12.dp)).padding(horizontal = 16.dp, vertical = 4.dp),
+        .background(TermColors.raised, CBoxShape.card).padding(horizontal = 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text("■", style = Term.small, color = TermColors.faint)
         Spacer(Modifier.width(12.dp))
@@ -220,7 +262,7 @@ private fun StoppedBar(busy: Boolean, onResume: () -> Unit) {
             contentAlignment = Alignment.Center) {
             Text("Resume", style = Term.small.copy(fontWeight = FontWeight.SemiBold),
                 color = if (busy) TermColors.faint else TermColors.text,
-                modifier = Modifier.background(TermColors.raisedHigh, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp))
+                modifier = Modifier.background(TermColors.raisedHigh, CBoxShape.pill).padding(horizontal = 14.dp, vertical = 8.dp))
         }
     }
 }
@@ -240,7 +282,7 @@ private suspend fun LazyListState.toBottom(last: Int) {
 }
 
 /** The conversation's rows in reference app order (see [Conversation]). */
-private fun chatRows(messages: List<CBoxMessage>, tree: List<CBoxNode>, hasMore: Boolean, activity: String?): List<ChatRow> =
+private fun chatRows(messages: List<CBoxMessage>, tree: List<CBoxNode>, hasMore: Boolean): List<ChatRow> =
     buildList {
         if (messages.isEmpty()) add(ChatRow.Empty)
         if (hasMore && messages.isNotEmpty()) add(ChatRow.Older)
@@ -248,10 +290,11 @@ private fun chatRows(messages: List<CBoxMessage>, tree: List<CBoxNode>, hasMore:
         val rounds = cboxRoundStarts(messages, hasMore)
         for (m in messages) {
             add(ChatRow.Msg(m, round = m.id in rounds))
-            groups.byTurn[m.id]?.let { add(ChatRow.Tree(m.id, it)) }
+            // R2: a reply with typed blocks lists its agents as Agent tool rows, so its inline tree would say it twice;
+            // live detail is the strip's "N agents ›" sheet. An older agent's reply keeps R1's tree.
+            if (m.blocks.isEmpty()) groups.byTurn[m.id]?.let { add(ChatRow.Tree(m.id, it)) }
         }
         if (groups.orphans.isNotEmpty()) add(ChatRow.Orphans(groups.orphans))
-        activity?.let { add(ChatRow.Activity(it)) }
     }
 
 /** No messages yet: a spinner while the snapshot loads, else what this tab is (reference app, "GUEST" → "PC"). */
@@ -275,11 +318,12 @@ private fun ChatEmpty(s: CBoxSession, loaded: Boolean) {
  */
 internal fun chatEmptySpinner(s: CBoxSession, loaded: Boolean) = !loaded && s.state != CBoxState.Starting
 
-internal fun chatEmptyTitle(s: CBoxSession) = if (s.state == CBoxState.Starting) "Claude is starting…" else "Nothing here yet"
+// R1 1.5: the status strip says "Starting Claude…", so the empty chat doesn't say it again; no "⋮ → Raw screen" jargon.
+internal fun chatEmptyTitle(s: CBoxSession) = if (s.state == CBoxState.Starting) "New chat" else "Nothing here yet"
 
 internal fun chatEmptyDetail(s: CBoxSession) =
     if (s.isComputer) "Runs in ${shortCwd(s.cwd)} on the PC."
-    else "Runs in ${shortCwd(s.cwd)} on the PC. Type below; ⋮ → Raw screen shows Claude's real screen."
+    else "Runs in ${shortCwd(s.cwd)} on the PC. Type your message below."
 
 /** Top of a long chat: pages in older messages (reference app CBoxLoadOlderRow). */
 @Composable
@@ -296,12 +340,21 @@ private fun LoadOlderRow(loading: Boolean, enabled: Boolean, onLoad: () -> Unit)
 
 /** The round ↓ over the list once the user scrolled up (reference app "Scroll to newest"). */
 @Composable
-private fun ScrollToNewest(modifier: Modifier, onClick: () -> Unit) {
-    Box(modifier.size(44.dp).semantics { contentDescription = "Scroll to newest" }.clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center) {
-        Box(Modifier.size(36.dp).background(TermColors.raisedHigh, CircleShape).border(1.dp, TermColors.rule, CircleShape),
-            contentAlignment = Alignment.Center) {
-            Text("↓", style = Term.body.copy(fontWeight = FontWeight.Bold), color = TermColors.text)
+private fun ScrollToNewest(fresh: Boolean, onClick: () -> Unit) {
+    // 12-03: the press shows on the 40 dp pill, not on the touch box around it.
+    val press = com.ikohub.ui.rememberPress()
+    Box(Modifier.heightIn(min = CBoxSpace.touch).semantics { contentDescription = if (fresh) "Scroll to newest, new messages" else "Scroll to newest" }
+        .clickable(interactionSource = press, indication = null, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        Row(Modifier.height(40.dp).pressShape(press, CBoxShape.pill).background(androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHighest, CBoxShape.pill)
+            .padding(horizontal = CBoxSpace.l),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (fresh) {
+                Box(Modifier.size(7.dp).background(TermColors.accent, CircleShape))
+                Spacer(Modifier.width(CBoxSpace.s))
+            }
+            CBoxGlyph(CBoxIcon.ChevronDown, TermColors.text, CBoxIconSize.inline)
+            Spacer(Modifier.width(6.dp))
+            Text(if (fresh) "New" else "Latest", style = Term.label, color = TermColors.text)
         }
     }
 }
@@ -354,6 +407,8 @@ internal fun rememberCBoxRawScreenState(): CBoxRawScreenState =
 @Composable
 internal fun CBoxSessionBody(s: CBoxSession, raw: CBoxRawScreenState, modifier: Modifier,
                              terminal: @Composable (CBoxTermTarget, Modifier) -> Unit, chat: @Composable ColumnScope.() -> Unit) {
+    // 12-03: Android Back on the raw screen goes back to the chat (it left the app; "‹ Chat" is out of thumb reach).
+    androidx.activity.compose.BackHandler(enabled = raw.isRaw(s.id)) { raw.back(s) }
     Column(modifier) {
         if (raw.isRaw(s.id)) terminal(CBoxTermTarget.Session(s.id), Modifier.fillMaxWidth().weight(1f))
         else chat()

@@ -26,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -71,11 +72,11 @@ internal fun historyWord(s: CBoxSession) = if (s.isArchived) "archived" else "st
 
 /** A row's second line: "~\proj · archived · 2 hours ago" (empty parts skipped). */
 internal fun historyMeta(s: CBoxSession, now: Double): String =
-    listOf(shortCwd(s.cwd), historyWord(s), historyWhen(s.lastActive, now)).filter(String::isNotEmpty).joinToString(" · ")
+    listOf(shortCwd(s.cwd), historyWord(s), historyWhen(s.lastMessageAt, now)).filter(String::isNotEmpty).joinToString(" · ")
 
 /** One row read as a whole by TalkBack: "fix grades, ~\proj, archived, 2 hours ago" (reference app `CBoxSpeech.historyRow`). */
 internal fun historySpeech(s: CBoxSession, now: Double): String =
-    listOf(s.displayTitle, shortCwd(s.cwd), historyWord(s), historyWhen(s.lastActive, now)).filter(String::isNotEmpty).joinToString(", ")
+    listOf(s.displayTitle, shortCwd(s.cwd), historyWord(s), historyWhen(s.lastMessageAt, now)).filter(String::isNotEmpty).joinToString(", ")
 
 /**
  * ⋯ History: archived and stopped chats, newest first. Tap reopens one as a tab ([onOpen]: unarchive if needed, then
@@ -84,12 +85,13 @@ internal fun historySpeech(s: CBoxSession, now: Double): String =
  */
 @Composable
 internal fun HistorySheet(history: List<CBoxSession>, load: (suspend () -> Unit)? = null, onDone: (() -> Unit)? = null,
-                          onOpen: (CBoxSession) -> Unit) {
+                          skew: Double = 0.0, onOpen: (CBoxSession) -> Unit) {
     var loading by remember { mutableStateOf(load != null) }
     LaunchedEffect(Unit) {
         try { load?.invoke() } finally { loading = false }
     }
-    val now = remember(history) { System.currentTimeMillis() / 1000.0 }
+    // The rows' times are the PC's clock: read "now" on it too (phone clock + the store's skew).
+    val now = remember(history, skew) { System.currentTimeMillis() / 1000.0 + skew }
     Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
         SheetHeader("History", trailing = onDone?.let { "Done" to it })
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
@@ -105,10 +107,11 @@ internal fun HistorySheet(history: List<CBoxSession>, load: (suspend () -> Unit)
                     Text("Stopped and archived Claude chats show up here.", style = Term.body, color = TermColors.dim,
                         textAlign = TextAlign.Center)
                 }
-                else -> Column(Modifier.fillMaxWidth().background(TermColors.raisedHigh, RoundedCornerShape(18.dp))
-                    .padding(horizontal = 16.dp, vertical = 2.dp)) {
+                // 12-03: the group clips its rows (their press highlight was square at the rounded corners); the rows
+                // carry the side padding, so the highlight spans the card.
+                else -> Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(TermColors.raisedHigh)) {
                     history.forEachIndexed { i, s ->
-                        if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(TermColors.text.copy(alpha = 0.07f)))
+                        if (i > 0) Box(Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(1.dp).background(TermColors.text.copy(alpha = 0.07f)))
                         HistoryRow(s, now) { onOpen(s) }
                     }
                 }
@@ -122,7 +125,7 @@ private fun HistoryRow(s: CBoxSession, now: Double, onClick: () -> Unit) {
     val speech = historySpeech(s, now)
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
         .semantics(mergeDescendants = true) { contentDescription = speech }
-        .clickable(onClickLabel = "Opens it as a tab", role = Role.Button, onClick = onClick).padding(vertical = 8.dp),
+        .clickable(onClickLabel = "Opens it as a tab", role = Role.Button, onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(s.state.glyph, style = Term.small.copy(fontWeight = FontWeight.Bold), color = stateColor(s.state))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {

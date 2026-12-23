@@ -31,9 +31,9 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         desc("Connecting to the PC").assertIsDisplayed()
         h.connect()
         idle()
-        text("No tabs open").assertIsDisplayed()
+        text("No chats open").assertIsDisplayed()
         text("Start Claude in a folder on pc.").assertIsDisplayed()
-        click("New tab") // the empty screen's button (reference app "New tab")
+        click("New chat") // the empty screen's button (reference app "New chat")
         rule.onNodeWithText("Start Claude").performScrollTo().assertIsDisplayed()
     }
 
@@ -43,11 +43,14 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         rule.setContent { h.Content() }
         idle()
         text("Can't reach the PC").assertIsDisplayed()
+        // R1 1.5: what to check in words; the socket error behind Details.
+        text("pc isn't answering", substring = true).assertIsDisplayed()
+        click("Details")
         text("failed to connect", substring = true).assertIsDisplayed()
         click("Retry")
         h.connect()
         idle()
-        text("No tabs open").assertIsDisplayed()
+        text("No chats open").assertIsDisplayed()
     }
 
     @Test
@@ -59,7 +62,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         for (i in 1..5) sessionRow("tab$i").performScrollTo().assertIsDisplayed()
         sessionRow("tab4").performScrollTo().performClick()
         idle()
-        assertEquals("tapping a row closes the sessions screen", 0, count("Phone sessions"))
+        assertTrue("tapping a row closes the sessions screen", !listShown())
         tab("tab4").assertIsDisplayed()
         text("hello from 4").assertIsDisplayed()
         assertEquals(0, count("hello from 1"))
@@ -78,17 +81,37 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         selectTab("two")
         text("second chat").assertIsDisplayed()
         longPress("two")
-        click("End session")
-        text("End this session?").assertIsDisplayed()
-        click("End session")
+        click("End chat")
+        // 12-03: no "End this chat?": the row goes at once behind "Chat ended · Undo"; the PC hears nothing yet.
+        text(com.ikohub.claude.CHAT_ENDED).assertIsDisplayed()
+        assertEquals(0, count("two"))
+        assertTrue(fake.calls.none { it.startsWith("patch") || it.startsWith("end") })
+        sendWaitingEnd()
         assertTrue("patch s2 title=null archived=true" in fake.calls)
+        closeSessions()
         assertEquals(0, count("two"))
         text("first chat").assertIsDisplayed() // the tab on its left, not wherever the strip starts
     }
 
-    /** Taps the sheet's "End session" with the clock held, then lets the end run (a few frames, well under 2 s). */
+    /** 12-03: Undo inside the window brings the chat back, open as it was, and the PC never hears of it. */
+    @Test
+    fun undoBringsTheEndedChatBackAndSendsNothing() {
+        add(session("s1", "one"), assistant("a1", 1, "first chat"))
+        add(session("s2", "two", created = 2.0), assistant("b1", 1, "second chat"))
+        launch()
+        selectTab("two")
+        sessionMenu("End chat")
+        text("first chat").assertIsDisplayed()
+        click("Undo")
+        text("second chat").assertIsDisplayed()
+        sendWaitingEnd()
+        assertTrue(fake.calls.none { it.startsWith("patch") || it.startsWith("end") })
+        assertEquals(0, count(com.ikohub.claude.CHAT_ENDED))
+    }
+
+    /** ⋮ End chat (12-03: no confirm), the undo window cut short, then a few frames for the end (well under 2 s). */
     private fun confirmEnd() {
-        rule.onNodeWithText("End session").performClick()
+        rule.runOnIdle { h.model.undo.flush() }
         repeat(5) { rule.mainClock.advanceTimeBy(50); idle() }
     }
 
@@ -100,7 +123,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         add(session("s2", "two", created = 2.0), assistant("b1", 1, "second chat"))
         launch()
         selectTab("two")
-        sessionMenu("End session")
+        sessionMenu("End chat")
         rule.mainClock.autoAdvance = false // the toast's 2 s must not run out by itself
         confirmEnd()
         assertTrue("end s2" in fake.calls)
@@ -115,7 +138,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
     fun theSessionEndedToastGoesAfterTwoSeconds() {
         add(session("s1", "one"), assistant("a1", 1, "hi"))
         launch()
-        sessionMenu("End session")
+        sessionMenu("End chat")
         rule.mainClock.autoAdvance = false
         confirmEnd()
         text("Session ended").assertIsDisplayed()
@@ -131,28 +154,27 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         add(session("s1", "one"), assistant("a1", 1, "still here"))
         fake.failNext["end"] = httpError(500, "close_failed")
         launch()
-        sessionMenu("End session")
-        click("End session")
+        sessionMenu("End chat")
+        sendWaitingEnd()
         text("Couldn't stop Claude on the PC. Try again.").assertIsDisplayed()
         text("still here").assertIsDisplayed()
         assertEquals(0, count("Session ended"))
     }
 
     @Test
-    fun theCloseKeyOnTheOpenTabConfirmsAndEndsAWorkingClaude() {
+    fun endChatOnTheOpenTabUndoesThenEndsAWorkingClaude() {
         add(session("s1", "one", CBoxState.Working), assistant("a1", 1, "busy"))
         launch()
-        sessionMenu("End session")
-        text("End this session?").assertIsDisplayed()
-        text("Stops Claude in", substring = true).assertIsDisplayed()
-        text("Claude is working right now; the current reply stops.").assertIsDisplayed()
-        click("Cancel")
-        assertEquals("cancel ends nothing", 0, fake.calls.count { it.startsWith("patch") })
+        sessionMenu("End chat")
+        // 12-03: the confirm sheet's "Claude is working right now" lives on in the undo bar.
+        text("Ended while working").assertIsDisplayed()
+        click("Undo")
+        assertEquals("undo ends nothing", 0, fake.calls.count { it.startsWith("patch") })
         text("busy").assertIsDisplayed()
-        sessionMenu("End session")
-        click("End session")
+        sessionMenu("End chat")
+        sendWaitingEnd()
         assertTrue("patch s1 title=null archived=true" in fake.calls)
-        text("No tabs open").assertIsDisplayed()
+        text("No chats open").assertIsDisplayed()
         clickDesc("More")
         click("History")
         text("one").assertIsDisplayed() // ended sessions can be reopened
@@ -164,8 +186,8 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         add(session("s1", "one"), assistant("a1", 1, "still here"))
         fake.failNext["patch"] = httpError(409, "busy")
         launch()
-        sessionMenu("End session")
-        click("End session")
+        sessionMenu("End chat")
+        sendWaitingEnd()
         text("still here").assertIsDisplayed()
         rule.onNodeWithText("one").assertIsDisplayed()
     }
@@ -176,15 +198,18 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         launch()
         h.push(CBoxEvent.Session(fake.change("s1") { it.copy(state = CBoxState.Closing, closeError = "taskkill: access denied") }), "e-1")
         idle()
-        text("× taskkill: access denied").assertIsDisplayed()
-        text("Claude didn't stop. Retry close").assertIsDisplayed() // composer hint
+        // R1 1.5: one message + Try again; the PC's reason behind Details; no second line above the composer.
+        text("Couldn't end Claude on the PC.").assertIsDisplayed()
+        assertEquals(0, count("Claude didn't stop. Retry close"))
+        click("Details")
+        text("taskkill: access denied").assertIsDisplayed()
         sendKey().assertIsNotEnabled()
-        click("Close again")
+        click("Try again")
         assertTrue("close s1" in fake.calls)
         text("Stopping Claude on the PC…").assertIsDisplayed()
         sendKey().assertIsNotEnabled()
         text("Closing on the PC…").assertIsDisplayed() // composer reason (reference app: "Closing on the reference app…")
-        assertEquals("the 202 clears the old error", 0, count("× taskkill: access denied"))
+        assertEquals("the 202 clears the old error", 0, count("taskkill: access denied"))
     }
 
     @Test
@@ -194,10 +219,10 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         h.push(CBoxEvent.Session(fake.change("s1") { it.copy(state = CBoxState.Closing, closeError = "taskkill: access denied") }), "e-1")
         idle()
         fake.failNext["close"] = httpError(500, "close_failed")
-        click("Close again")
-        text("Close again").assertIsDisplayed()
-        text("× Couldn't stop Claude on the PC. Try again.").assertExists()
-        click("Close again")
+        click("Try again")
+        text("Try again").assertIsDisplayed()
+        text("Couldn't end Claude on the PC.").assertExists()
+        click("Try again")
         assertEquals(2, fake.calls.count { it == "close s1" })
         text("Stopping Claude on the PC…").assertIsDisplayed()
     }
@@ -207,7 +232,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         fake.listError = httpError(503, "registry_blocked")
         launch()
         text("Can't read the session list").assertIsDisplayed()
-        assertEquals(0, count("No tabs open"))
+        assertEquals(0, count("No chats open"))
         fake.listError = null
         add(session("s1", "one"), assistant("a1", 1, "back again"))
         click("Retry")
@@ -272,7 +297,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         openSessions()
         rule.onNodeWithText("New chat").assertIsEnabled().performClick()
         idle()
-        text("6 Claude tabs are already running. Close one first.").assertIsDisplayed()
+        rule.onNodeWithText("6 Claude tabs are already running. Close one first.").performScrollTo().assertIsDisplayed()
         rule.onNodeWithText("Start Claude").performScrollTo().assertIsNotEnabled()
     }
 
@@ -288,7 +313,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         assertEquals(0, count("Close console"))
     }
 
-    /** 1.8.2 layout: one row = tabs + Agent tree + Interrupt + ⋮; ⋮ has the status words and History (no Settings here). */
+    /** 1.8.2 layout: one row = tabs + Agent tree + ⋮ (R1: Stop moved to the strip); ⋮ has the status words and History (no Settings here). */
     @Test
     fun oneTopRowWithTheStatusAndHistoryInTheMenu() {
         add(session("s1", "one", CBoxState.Working), assistant("a1", 1, "busy"))
@@ -296,13 +321,11 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         val tab = rule.onNodeWithText("one").getBoundsInRoot()
         val menu = rule.onNodeWithContentDescription("More").getBoundsInRoot()
         assertTrue("⋮ on the tab row", menu.top < tab.bottom && menu.bottom > tab.top)
-        desc("Interrupt").assertIsDisplayed()
+        desc("Stop").assertIsDisplayed()
         assertEquals("no header title any more", 0, count("History"))
-        val agents = rule.onNodeWithContentDescription("Agent tree").getBoundsInRoot()
-        assertTrue("Agent tree key on the tab row", agents.top < tab.bottom && agents.bottom > tab.top)
         clickDesc("More")
         text("working").assertIsDisplayed()
-        assertEquals("the agent tree left ⋮ (feedback 1.8.2)", 0, count("Agent tree", substring = true))
+        text("Agents").assertIsDisplayed() // 12-06: the Agents sheet is in ⋮ (and on the strip), not a top-row key
         text("History").assertIsDisplayed()
         assertEquals("reference app-only header items stay out", 0, count("Settings", substring = true))
     }
@@ -312,7 +335,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         add(session("s1", "one"), assistant("a1", 1, "hi"))
         launch()
         clickDesc("More")
-        listOf("Raw screen", "Rename", "End session").forEach { text(it).assertIsDisplayed() }
+        listOf("Raw screen", "Rename", "End chat").forEach { text(it).assertIsDisplayed() }
         click("Raw screen")
         text("TERMINAL session:s1").assertIsDisplayed()
         desc("Back to chat").assertIsDisplayed()
@@ -327,7 +350,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
     fun interruptInTheControlsSendsOneEscape() {
         add(session("s1", "one", CBoxState.Working), assistant("a1", 1, "busy"))
         launch()
-        clickDesc("Interrupt")
+        clickDesc("Stop")
         assertEquals(1, fake.calls.count { it.startsWith("interrupt") })
     }
 
@@ -337,7 +360,7 @@ class ClaudeBoxTabsUiTest : CBoxUiTestBase() {
         launch()
         val resumes = count("Resume") // the chat's stopped bar has one too
         longPress("one")
-        listOf("Rename", "End session").forEach { text(it).assertIsDisplayed() }
+        listOf("Rename", "End chat").forEach { text(it).assertIsDisplayed() }
         assertEquals("the menu adds Resume", resumes + 1, count("Resume"))
         assertEquals("no raw screen for a stopped chat", 0, count("Raw screen"))
         assertEquals("no close for a stopped chat", 0, count("Close"))

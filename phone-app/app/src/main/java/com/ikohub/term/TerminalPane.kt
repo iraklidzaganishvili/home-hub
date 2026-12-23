@@ -1,5 +1,9 @@
 package com.ikohub.term
 
+import androidx.activity.compose.LocalActivity
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -7,25 +11,19 @@ import android.graphics.Typeface
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -36,13 +34,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ikohub.ui.kit.*
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ikohub.HubApi
@@ -64,6 +66,12 @@ private const val DEFAULT_TEXT_SP = 12f
  */
 @Composable
 internal fun TerminalPane(target: TermTarget, api: HubApi, modifier: Modifier = Modifier) {
+    // The keyboard is the terminal's: left alone it stays up over the screen he goes back to and covers the tabs.
+    val host = LocalView.current
+    val activity = LocalActivity.current
+    DisposableEffect(host) {
+        onDispose { if (activity?.isChangingConfigurations != true) ViewCompat.getWindowInsetsController(host)?.hide(WindowInsetsCompat.Type.ime()) }
+    }
     // key(): a new target gets a fresh view, session and socket (AndroidView never swaps its view in place).
     key(target, api) { TerminalPaneContent(target, api, modifier) }
 }
@@ -127,20 +135,31 @@ private fun TerminalPaneContent(target: TermTarget, api: HubApi, modifier: Modif
         onPauseOrDispose { socket.stop() }
     }
 
-    Column(modifier.background(Color.Black)) {
-        StatusStrip(state, onRetry = { socket.start() })
-        AndroidView(
-            factory = { view },
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
-        ExtraKeys(ctrl = ctrl, onCtrl = { ctrl = !ctrl }) { key ->
-            when (key) {
-                is ExtraKey.Text -> session.write(key.bytes, 0, key.bytes.size)
-                is ExtraKey.Code -> view.handleKeyCode(key.keyCode, 0)
-                ExtraKey.Paste -> SessionClient(context, view).onPasteTextFromClipboard(session)
-            }
-            view.requestFocus()
+    TerminalFrame(state, ctrl, onCtrl = { ctrl = !ctrl }, onRetry = { socket.start() }, modifier = modifier, onKey = { key ->
+        when (key) {
+            is ExtraKey.Text -> session.write(key.bytes, 0, key.bytes.size)
+            is ExtraKey.Code -> view.handleKeyCode(key.keyCode, 0)
+            ExtraKey.Paste -> SessionClient(context, view).onPasteTextFromClipboard(session)
         }
+        view.requestFocus()
+    }) { AndroidView(factory = { view }, modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp)) }
+}
+
+/**
+ * What stands around the terminal: its state floats over it (a strip above would change the terminal's height, and with
+ * it the rows of whatever runs in it, on every reconnect) and the key row under it.
+ */
+@Composable
+internal fun TerminalFrame(state: TermConnState, ctrl: Boolean, onCtrl: () -> Unit, onRetry: () -> Unit, modifier: Modifier = Modifier,
+    onKey: (ExtraKey) -> Unit, terminal: @Composable () -> Unit) {
+    val ended = state is TermConnState.Exited || state is TermConnState.Failed
+    val dim = animateFloatAsState(if (ended) 0.4f else 1f, HubMotion.fade(), label = "ended")
+    Column(modifier.background(MaterialTheme.colorScheme.background)) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = dim.value }) { terminal() }
+            StatusFloat(state, onRetry, Modifier.align(if (ended) Alignment.BottomCenter else Alignment.TopCenter))
+        }
+        ExtraKeys(ctrl, enabled = !ended, onCtrl = onCtrl, onKey = onKey)
     }
 }
 
@@ -153,16 +172,26 @@ internal fun statusText(state: TermConnState): String? = when (state) {
     is TermConnState.Failed -> state.reason
 }
 
+/** A small pill while it connects, a panel with the way back once it ended; nothing while it works. */
 @Composable
-private fun StatusStrip(state: TermConnState, onRetry: () -> Unit) {
+private fun StatusFloat(state: TermConnState, onRetry: () -> Unit, modifier: Modifier) {
     val text = statusText(state) ?: return
-    val final = state is TermConnState.Exited || state is TermConnState.Failed
-    Surface(color = if (state is TermConnState.Failed) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(horizontal = 12.dp),
+    val c = MaterialTheme.colorScheme
+    val ended = state is TermConnState.Exited || state is TermConnState.Failed
+    if (!ended) {
+        Row(modifier.padding(top = 10.dp).clip(HubShape.pill).background(c.surfaceContainerHigh).padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-            if (final) TextButton(onClick = onRetry) { Text(if (state is TermConnState.Exited) "Reattach" else "Retry") }
+            HubDot(HubTone.Accent, size = 7.dp, live = true)
+            Text(text, Modifier.padding(start = 8.dp), style = HubType.meta, color = c.onSurface)
         }
+        return
+    }
+    val failed = state is TermConnState.Failed
+    Row(modifier.padding(12.dp).fillMaxWidth().clip(HubShape.card).background(c.surfaceContainerHigh).padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Glyph(if (failed) Glyphs.Error else Glyphs.Terminal, if (failed) c.error else c.onSurfaceVariant, 19.dp)
+        Text(text, Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium, color = c.onSurface)
+        HubButton(if (failed) "Retry" else "Reattach", kind = HubButtonKind.Tonal, onClick = onRetry)
     }
 }
 
@@ -199,38 +228,39 @@ internal sealed class ExtraKey(val label: String, val description: String = labe
     }
 }
 
-private val KeyRowBg = Color(0xFF1A1714)
-private val KeyFg = Color(0xFFE6DED6)
-
+/** Nine keys abreast on a 360 dp phone: 48 dp high, as wide as that leaves. */
 @Composable
-private fun ExtraKeys(ctrl: Boolean, onCtrl: () -> Unit, onKey: (ExtraKey) -> Unit) {
+private fun ExtraKeys(ctrl: Boolean, enabled: Boolean, onCtrl: () -> Unit, onKey: (ExtraKey) -> Unit) {
+    val c = MaterialTheme.colorScheme
     var more by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().background(KeyRowBg).padding(horizontal = 2.dp, vertical = 2.dp)) {
+    Row(Modifier.fillMaxWidth().background(c.surfaceContainer).padding(horizontal = 4.dp, vertical = 4.dp)) {
         val key = Modifier.weight(1f)
-        KeyButton(ExtraKey.row[0].label, ExtraKey.row[0].description, key) { onKey(ExtraKey.row[0]) }
-        KeyButton(ExtraKey.row[1].label, ExtraKey.row[1].description, key) { onKey(ExtraKey.row[1]) }
-        KeyButton("Ctrl", if (ctrl) "Control, on" else "Control", key, active = ctrl, onClick = onCtrl)
-        for (k in ExtraKey.row.drop(2)) KeyButton(k.label, k.description, key) { onKey(k) }
+        ExtraKey.row.take(2).forEach { k -> KeyButton(k.label, k.description, key, enabled = enabled) { onKey(k) } }
+        KeyButton("Ctrl", if (ctrl) "Control, on" else "Control", key, active = ctrl, enabled = enabled, onClick = onCtrl)
+        ExtraKey.row.drop(2).forEach { k -> KeyButton(k.label, k.description, key, enabled = enabled, icon = arrows[k.label]) { onKey(k) } }
         Box(key) {
-            KeyButton("⋯", "More keys", Modifier.fillMaxWidth()) { more = true }
-            DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+            KeyButton("More", "More keys", Modifier.fillMaxWidth(), enabled = enabled, icon = Glyphs.More) { more = true }
+            DropdownMenu(expanded = more, onDismissRequest = { more = false }, shape = HubShape.well, containerColor = c.surfaceContainerHigh) {
                 for (k in ExtraKey.more) DropdownMenuItem(
-                    text = { Text(k.label, fontFamily = FontFamily.Monospace, fontSize = 15.sp) },
+                    text = { Text(k.label, style = MaterialTheme.typography.bodyLarge) },
                     onClick = { more = false; onKey(k) })
             }
         }
     }
 }
 
+private val arrows = mapOf("←" to Glyphs.ArrowLeft, "↑" to Glyphs.Up, "↓" to Glyphs.Down, "→" to Glyphs.ArrowRight)
+
 @Composable
-private fun KeyButton(label: String, description: String, modifier: Modifier, active: Boolean = false, onClick: () -> Unit) {
-    Box(modifier.heightIn(min = 44.dp).padding(1.dp)
-        .background(if (active) MaterialTheme.colorScheme.primary else Color(0xFF2A2521), RoundedCornerShape(6.dp))
-        .semantics { contentDescription = description }
-        .clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center) {
-        Text(label, color = if (active) MaterialTheme.colorScheme.onPrimary else KeyFg, maxLines = 1,
-            fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+private fun KeyButton(label: String, description: String, modifier: Modifier, active: Boolean = false, enabled: Boolean = true,
+    icon: Glyphs? = null, onClick: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val ink = (if (active) c.onPrimary else c.onSurface).copy(alpha = if (enabled) 1f else 0.38f)
+    Box(modifier.height(48.dp).padding(2.dp).hubPress(HubShape.small, enabled, onClick = onClick)
+        .background(if (active) c.primary else c.surfaceContainerHighest)
+        .semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
+        if (icon != null) Glyph(icon, ink, 17.dp)
+        else Text(label, color = ink, maxLines = 1, softWrap = false, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 

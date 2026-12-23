@@ -50,10 +50,17 @@ class CBoxThemeTest {
     }
 
     @Test
-    fun endSessionSaysWhatItDoesLikeTheReferenceApp() {
-        assertEquals("Stops Claude in ~\\proj and closes its tab here and on the PC. The chat stays in History.",
+    fun onlyAPcChatThePcCanCloseOffersEnd() {
+        val pc = CBoxSession("pc-a", source = CBoxSource.Computer)
+        assertEquals(listOf(true, false, true, false), listOf(CBoxSession("a"), pc, pc.copy(canEnd = true),
+            pc.copy(canEnd = true, state = CBoxState.Stopped)).map(::cboxCanEnd))
+    }
+
+    @Test
+    fun endSessionSaysWhatItDoesLikeTheTuf() {
+        assertEquals("Stops Claude in ~\\proj and closes its tab on the PC. The chat stays in History.",
             endSessionMessage("C:\\Users\\User\\proj"))
-        assertEquals("No tabs open", NO_TABS_TITLE)
+        assertEquals("No chats open", NO_TABS_TITLE)
         assertEquals("Start Claude in a folder on pc.", NO_TABS_DETAIL)
     }
 

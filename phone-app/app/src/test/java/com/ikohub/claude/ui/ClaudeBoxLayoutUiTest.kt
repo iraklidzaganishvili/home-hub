@@ -12,7 +12,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.ikohub.claude.CBoxEvent
 import com.ikohub.claude.CBoxOption
@@ -30,6 +30,7 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
     fun attachMessageAndSendSitOnOneLine() {
         add(session("s1", "one", CBoxState.Working), user("u1", 1, "go"))
         launch()
+        type("next") // while Claude works, Send joins Stop once there is something to send
         val attach = desc("Attach").getBoundsInRoot()
         val send = desc("Send").getBoundsInRoot()
         val field = composer().getBoundsInRoot()
@@ -40,12 +41,27 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
     }
 
     @Test
-    fun theComposerHasNoStopKeyOrKeyBar() {
+    fun stopAndSendTradePlaces() {
         add(session("s1", "one", CBoxState.Working), user("u1", 1, "hi"))
         launch()
         desc("Attach").assertIsDisplayed()
+        desc("Stop").assertIsDisplayed()
+        assertEquals("nothing to send", 0, rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Send")).fetchSemanticsNodes().size)
+        h.push(CBoxEvent.Status("s1", CBoxState.Idle, null, null), "e-1")
+        idle()
         desc("Send").assertIsDisplayed()
-        assertEquals(0, rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Stop Claude's reply")).fetchSemanticsNodes().size)
+        assertEquals("nothing to stop", 0, rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Stop")).fetchSemanticsNodes().size)
+    }
+
+    /** On an empty focused draft Send puts the keyboard away: it must not turn into Stop under the user's thumb. */
+    @Test
+    fun sendStaysWhileTypingSoATapNeverStopsClaudeByAccident() {
+        add(session("s1", "one", CBoxState.Working), user("u1", 1, "hi"))
+        launch()
+        composer().performClick(); idle()
+        clickDesc("Send")
+        composer().assertIsNotFocused()
+        assertEquals(0, fake.calls.count { it.startsWith("interrupt") })
     }
 
     @Test
@@ -55,9 +71,10 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
         h.push(CBoxEvent.Status("s1", CBoxState.Working, "✻ Cogitating… (12s · ↓ 3.4k tokens)", null), "e-1")
         idle()
         assertTabState("one", "working") // 1.8.1: the chip's state (the status line folded into ⋮)
-        // reference app CBoxActivityLine: Claude's spinner line verbatim, one line, after the last message.
-        text("✻ Cogitating… (12s · ↓ 3.4k tokens)").assertIsDisplayed()
-        rule.onNodeWithContentDescription("Claude is working: ✻ Cogitating… (12s · ↓ 3.4k tokens)").assertExists()
+        // R1 1.2: the spinner is parsed into the pinned strip (glyph gone, time and tokens kept).
+        text("Cogitating").assertIsDisplayed()
+        text("12s", substring = true).assertIsDisplayed()
+        text("↓ 3.4k").assertIsDisplayed()
     }
 
     @Test
@@ -80,12 +97,12 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
         for (i in 1..8) add(session("s$i", title = "session number $i with a long name", created = i.toDouble()))
         launch()
         val button = tab("session number 1 with a long name").getBoundsInRoot()
-        // A 32 dp capsule inside a 44 dp touch target; the name is clipped so the top row keeps its keys.
-        assertTrue("compact button height: ${button.bottom - button.top}", button.bottom - button.top <= 48.dp)
+        // Two lines (name, folder); the name is clipped so the top row keeps its keys.
+        assertTrue("compact button height: ${button.bottom - button.top}", button.bottom - button.top <= 60.dp)
         desc("More").assertIsDisplayed()
-        desc("Agent tree").assertIsDisplayed()
         openSessions()
-        sessionRow("session number 8 with a long name").performScrollTo().assertIsDisplayed()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(androidx.compose.ui.test.hasText("session number 8 with a long name"))
+        sessionRow("session number 8 with a long name").assertIsDisplayed()
         rule.onNodeWithText("New chat").assertIsDisplayed()
     }
 
@@ -93,7 +110,7 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
 
     private fun transcript() = rule.onNode(hasScrollToIndexAction())
 
-    /** Tabs, Show on PC, Interrupt and ⋮ share ONE row: the transcript starts right under it (1.8.0: ~190 dp). */
+    /** Tabs, Show on PC and ⋮ share ONE row: the transcript starts right under it (1.8.0: ~190 dp). */
     @Test
     @org.robolectric.annotation.Config(qualifiers = "w360dp-h780dp") // 1.9.1: 48 dp keys; at 320 dp Show on PC goes into ⋮
     fun theTopAreaIsOneSlimRow() {
@@ -102,9 +119,9 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
         launch()
         val top = transcript().getBoundsInRoot().top
         println("TOP-AREA-DP $top")
-        assertTrue("top area height: $top", top <= 52.dp)
+        assertTrue("top area height: $top", top <= 60.dp)
         val tab = rule.onNodeWithText("one").getBoundsInRoot()
-        for (d in listOf("Show on PC", "Interrupt", "More")) {
+        for (d in listOf("Show on PC", "More")) {
             val key = desc(d).assertIsDisplayed().getBoundsInRoot()
             assertTrue("$d sits on the tab row", key.top < tab.bottom && key.bottom > tab.top)
         }
@@ -137,7 +154,7 @@ class ClaudeBoxLayoutUiTest : CBoxUiTestBase() {
         composer().performClick(); idle()
         composer().assertIsFocused()
         openSessions() // the session button is on the top row
-        clickDesc("Close")
+        closeSessions()
         composer().assertIsNotFocused()
     }
 

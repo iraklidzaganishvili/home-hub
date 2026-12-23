@@ -159,9 +159,15 @@ class TouchMathTest {
         assertEquals(PcState.Offline, pcState(false, false, null, false, wakeSentAgoMs = WakeWindowMs + 1))
         assertEquals(PcState.Locked, pcState(true, true, "locked", false))
         assertEquals(PcState.DisplayAsleep, pcState(true, true, "waking", false))
-        assertEquals(PcState.Reconnecting, pcState(true, true, "retrying", false))
+        assertEquals(PcState.NoPicture, pcState(true, true, "retrying", false))
         assertEquals(PcState.Reconnecting, pcState(true, false, null, true))
         assertEquals(PcState.Online, pcState(true, true, null, true))
+        // First connection, not a lost one; and what a restart sent from here looks like until the picture is back.
+        assertEquals(PcState.Checking, pcState(true, false, null, false, seen = false))
+        assertEquals(PcState.Leaving, pcState(false, false, null, false, leaving = PowerAction.Restart))
+        assertEquals(PcState.Offline, pcState(false, false, null, false, leaving = PowerAction.Sleep))
+        assertEquals(PcState.Offline, pcState(false, false, null, false, problem = PcProblem.Unsupported))
+        assertEquals(PcState.Busy, pcState(true, false, null, false, problem = PcProblem.Busy))
         // Health briefly unknown but input is still live: trust the live socket.
         assertEquals(PcState.Online, pcState(false, true, null, true))
         assertEquals(500L, backoffMs(0))

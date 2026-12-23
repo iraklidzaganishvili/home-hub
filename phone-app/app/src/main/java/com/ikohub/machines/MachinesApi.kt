@@ -2,70 +2,58 @@ package com.ikohub.machines
 
 import com.ikohub.HubApi
 import com.ikohub.HubConfig
+import com.ikohub.HttpStatusException
 import com.ikohub.attempt
-import com.ikohub.httpErrorMessage
+import com.ikohub.bodyOrThrow
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.suspendCancellableCoroutine
-import okhttp3.Call
-import okhttp3.Callback
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Request
-import okhttp3.Response
 
 /** Reads for the Machines tab. All GETs; nothing here changes anything on a machine. */
 internal class MachinesApi(private val config: HubConfig) {
     private val api = HubApi(config)
 
-    private class HttpStatus(val code: Int, message: String) : IOException(message)
-
     companion object {
-        // Short deadline: the tab polls every few seconds, a hung call should just skip a beat.
-        private val client by lazy { HubApi.client.newBuilder().callTimeout(7, TimeUnit.SECONDS).build() }
+        // Short deadlines: the tab polls every few seconds, a hung call should just skip a beat. A machine that is up
+        // accepts at once, so a sleeping PC is known after the connect timeout.
+        private val client by lazy {
+            HubApi.client.newBuilder().connectTimeout(3_500, TimeUnit.MILLISECONDS).callTimeout(7, TimeUnit.SECONDS).build()
+        }
     }
+
+    /** The PC base these reads go to: another one = the other OS is booted. */
+    val pcUrl: String get() = config.pc
 
     fun serversRequest(): Request = api.request(config.hub, "api", "machines").build()
     fun sysinfoRequest(): Request = api.pc("sysinfo").build()
     fun healthRequest(): Request = api.pc("health").build()
 
-    private suspend fun get(request: Request): String = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    val body = response.use {
-                        val text = it.body?.string().orEmpty()
-                        if (!it.isSuccessful) throw HttpStatus(it.code, httpErrorMessage(it.code, text))
-                        text
-                    }
-                    continuation.resume(body)
-                } catch (error: Exception) {
-                    continuation.resumeWithException(error)
-                }
-            }
-        })
-    }
+    /** HubApi.execute also asks PcHost for a side check when the PC doesn't answer (it may have switched OS). */
+    private suspend fun get(request: Request): String = api.execute(request, client) { it.bodyOrThrow().string() }
 
-    suspend fun servers(): Result<List<Machine>> = attempt { parseMachines(get(serversRequest())) }
+    suspend fun servers(): Result<List<Machine>> = attempt {
+        val raw = get(serversRequest())
+        withContext(Dispatchers.Default) { parseMachines(raw) }
+    }
 
     /** pc: full stats if the agent has `/api/sysinfo`, else reachability from `/api/health`. */
     suspend fun pc(): Machine {
-        val full = attempt { parsePc(get(sysinfoRequest())) }
+        val full = attempt {
+            val raw = get(sysinfoRequest())
+            withContext(Dispatchers.Default) { parsePc(raw) }
+        }
         full.getOrNull()?.let { return it }
-        val notSupported = (full.exceptionOrNull() as? HttpStatus)?.code == 404
-        val health = attempt { pcFromHealth(get(healthRequest())) }
-        return health.getOrNull()?.let { if (notSupported) it else it.copy(error = full.exceptionOrNull()?.message) }
-            ?: offline("pc", "asleep or offline")
+        val trouble = troubleOf(full.exceptionOrNull())
+        // Nobody there: health would only time out as well.
+        if (trouble != Trouble.Broken) return offline("pc", trouble)
+        return attempt { get(healthRequest()) }.fold({ pcWithoutStats }, { offline("pc", troubleOf(it)) })
     }
+}
 
-    suspend fun refresh(previous: List<Machine>): List<Machine> = coroutineScope {
-        val servers = async { servers() }
-        val pc = async { pc() }
-        merge(previous, servers.await(), pc.await())
-    }
+internal fun troubleOf(error: Throwable?): Trouble = when {
+    error is HttpStatusException -> if (error.code == 401 || error.code == 403) Trouble.Refused else Trouble.Broken
+    error is IOException -> Trouble.Silent
+    else -> Trouble.Broken
 }

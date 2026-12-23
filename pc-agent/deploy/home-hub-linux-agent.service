@@ -1,0 +1,29 @@
+[Unit]
+Description=home hub pc-arch agent (pc-agent --linux-pc: phone Claude box chats + the user's own terminal chats on pc-arch)
+After=network-online.target
+Wants=network-online.target
+# A bad start (no .token, bad cbox.json, no --bind) retries 5 times in 5 min, then stays failed: no hot loop.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# The ONE address the agent listens on: this PC's tailnet IP and port. Change it here only. It must be a tailnet IP: pc-agent refuses 0.0.0.0 / ::
+# and refuses to start without it. It waits for the address itself if Tailscale is not up yet.
+Environment=HOME_HUB_BIND=100.64.0.21:8791
+# %h always exists; the agent creates ~/sessions (where phone chats start) itself.
+WorkingDirectory=%h
+Environment=TERM=xterm-256color
+Environment=COLORTERM=truecolor
+# No PrivateTmp: the agent must see the user's tmux sockets in /tmp/tmux-1000. XDG_RUNTIME_DIR comes
+# from the user manager. No TMUX in this env: the agent addresses tmux servers by socket only.
+UnsetEnvironment=TMUX TMUX_PANE
+# A login shell loads ~/.profile, so PATH has whatever claude is current: no pinned version here.
+# The agent takes the first `claude` on PATH (HOME_HUB_CLAUDE_EXE or cbox.json claude_exe override it).
+# --bind takes the address from HOME_HUB_BIND above (expanded by systemd or, failing that, by bash
+# from the same env). Unset or empty = --bind "" = the agent refuses to start: never a default.
+ExecStart=/bin/bash -lc 'exec %h/home-hub/linux-agent/pc-agent serve --linux-pc --bind "${HOME_HUB_BIND}" --dir %h/home-hub/linux-agent'
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

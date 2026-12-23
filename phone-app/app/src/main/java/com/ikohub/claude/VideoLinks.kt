@@ -4,7 +4,7 @@ import java.net.URI
 import java.net.URLDecoder
 
 /*
- * Video links in Claude box messages (contract §4, same behaviour as the reference app's the reference app's UI kit VideoLinks.swift):
+ * Video links in Claude box messages (contract §4, same behaviour as the reference app's UI kit VideoLinks.swift):
  * which URLs are videos, the moment a link points at, and the label for it. Pure, so it is unit tested
  * (VideoLinksTest lists the shared vectors). No network: this never fetches anything.
  */

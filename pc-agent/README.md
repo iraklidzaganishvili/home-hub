@@ -1,11 +1,11 @@
 # pc-agent
 
-The PC side of Home Hub. A single Rust binary that runs on a Windows PC and lets the Home Hub Android
+The PC side of Home Hub. A single Rust binary that runs on the PC, on Windows or Linux, and lets the Home Hub Android
 app (see `../phone-app`) use that PC remotely: chat with Claude Code sessions running on it, view and
 control the screen, browse and transfer files, open terminals, and read system status.
 
-The same binary also runs on Linux in a reduced "laptop agent" mode (`pc-agent serve --cbox-only`) that
-only hosts Claude Code sessions.
+On Linux it has three modes: `serve --linux-pc` for a desktop (chats, screen, files, terminal, system updates),
+`serve --cbox-only` for a machine that only hosts Claude Code sessions, and `serve --updates-only`.
 
 ## How it connects
 
@@ -20,6 +20,7 @@ only hosts Claude Code sessions.
 - `server.rs`: axum router, bearer middleware, startup. Routes: `/api/health`, `/api/sysinfo`,
   `/api/control/*`, `/api/browse/*`, `/api/files`, `/api/term/*`, `/api/cbox/*`.
 - `cbox/`: Claude Code sessions driven from the phone.
+  - `live.rs`: live state of a session from Claude Code's own hook events.
   - `sessions.rs`, `state.rs`, `deliver.rs`: session manager, an explicit state machine per session, and
     delivery of typed messages into Claude's input box.
   - `mux.rs`, `wezpane.rs`, `pty.rs`: hosting. Sessions run as panes in the user's WezTerm mux (default),
@@ -42,7 +43,9 @@ only hosts Claude Code sessions.
 - `browse.rs`, `files.rs`: read-only browsing of user folders and drives, and a phone drop folder.
 - `term.rs`: WebSocket terminal broker (local PowerShell and SSH consoles to configured hosts).
 - `sysinfo.rs`, `power.rs`: status snapshot for the Machines tab; sleep, restart and shut down.
-- `laptop.rs`: the Linux cbox-only mode.
+- `laptop.rs`: the Linux modes.
+- `linux/`: remote control of a Hyprland desktop (screen capture, hardware H.264 encoding, input) and system updates.
+- `cbox/tmuxpane.rs`, `cbox/computer/linux.rs`: Claude sessions the user started in tmux on Linux.
 
 ## Build
 
@@ -60,7 +63,7 @@ copies the binary to `%LOCALAPPDATA%\home-hub`, restricts the token file to the 
 logon task that runs the agent in the user's interactive session (needed for screen capture and input).
 `deploy/ffmpeg.ps1` fetches a pinned ffmpeg build for hardware video.
 
-Linux laptop agent: `cargo build --release`, then see `deploy/home-hub-laptop-agent.service`.
+Linux laptop agent: `cargo build --release`, then see `deploy/home-hub-laptop-agent.service` and `deploy/home-hub-linux-agent.service`.
 
 Some tests start a fake `claude` written in Python (`tests/fixtures/cbox/fake`), so `python3` should be
 on the PATH. Tests marked `#[ignore]` need a real Claude Code install.

@@ -1,0 +1,16 @@
+[Unit]
+Description=mail-sync (copies Gmail into data/mail.db, read-only on Gmail)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/home-hub/server/email
+EnvironmentFile=%h/home-hub/server/email/.env
+UMask=0077
+ExecStart=/usr/bin/python3 -u mail/mail_sync.py run
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

@@ -9,7 +9,8 @@
 --
 -- It runs only in the GUI process (wezterm.gui is nil in the mux server and in `wezterm cli`). Every
 -- 0.5 s it looks for requests pc-agent dropped into %LOCALAPPDATA%\home-hub\wez-requests\<id>.json and
--- answers each with <id>.result. A request names a chat (session id + one-use viewer ticket); this
+-- answers each with <id>.result. Kind "workspace" names one of his existing workspaces: his window
+-- switches to it (mux hosting's Show on PC). Kind "show" names a chat (session id + one-use viewer ticket); this
 -- file builds the command itself: only `cmd.exe /d /c <LOCALAPPDATA>\home-hub\pc-agent.exe view <id>
 -- <ticket>` (or a fixed echo for kind "test") ever runs. Nothing from the request reaches a command
 -- line unchecked. Tabs go to the user's own mux (the `unix` domain their GUI is connected to), so they run at
@@ -140,8 +141,34 @@ local function live_set(s)
   return set
 end
 
+-- kind "workspace" (mux hosting's Show on PC): bring the named workspace up in his window, the way his
+-- own workspace keys do. pc-agent activates the chat's pane over the cli itself; the cli can't switch
+-- the GUI's workspace. Only an existing workspace: SwitchToWorkspace would make a new one.
+local MAX_WORKSPACE = 256
+
+local function switch_workspace(req)
+  local name = req.name
+  if type(name) ~= 'string' or name == '' or #name > MAX_WORKSPACE or name:find('%c') then
+    return { ok = false, error = 'bad request' }
+  end
+  local known = false
+  for _, ws in ipairs(wezterm.mux.get_workspace_names()) do
+    if ws == name then known = true end
+  end
+  if not known then return { ok = false, error = 'no such workspace' } end
+  local _, why = attached_domain()
+  if why then return { ok = false, error = why } end
+  local gui = wezterm.gui.gui_windows()[1]
+  if not gui then return { ok = false, error = 'WezTerm has no window' } end
+  local ok, active = pcall(function() return gui:active_workspace() end)
+  if ok and active == name then return { ok = true, switched = false } end
+  gui:perform_action(wezterm.action.SwitchToWorkspace { name = name }, gui:active_pane())
+  return { ok = true, switched = true }
+end
+
 local function open(req)
   local key, args, env, viewer, live
+  if req.kind == 'workspace' then return switch_workspace(req) end
   if req.kind == 'test' then
     key, viewer = 'test', 'test'
     args = { CMD, '/d', '/k', 'echo Home Hub WezTerm hook test. Close this tab.' }

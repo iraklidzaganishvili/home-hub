@@ -1,78 +1,61 @@
-# home-hub
+# Home Hub
 
-My setup for working with Claude from anywhere: a Discord bot (this folder) and a phone app with a PC agent (`phone-app/`, `pc-agent/`, see the end). The bot gives each Discord channel or thread its own Claude Code session, built on the Claude Agent SDK and running on Bun. I built it so I could work with Claude from my phone: start a thread, give it a task, come back later and continue the same session. The same process also runs one-shot agents behind an HTTP hooks endpoint, such as an email classifier.
+Home Hub is an Android app that has my calendar, my email and my files in one place, and lets me talk to Claude while it works on my computer. I can give it a task from my phone and answer its questions from wherever I am.
 
-## How a turn runs
+It also gives me the computer itself: I can have an AI find a file on it, open a terminal, or take over the screen, mouse and keyboard.
 
-1. A message arrives in `#assistant` (one long-lived session) or in a thread under `#full` (Opus) or `#lite` (Sonnet). `/c` and `/cl` open a new thread.
-2. Attachments are downloaded into the workspace. Text files are inlined into the prompt; images, PDFs and other files are passed as paths for the session to read.
-3. The turn waits for any earlier turn on the same channel or thread to finish (`lib/discord.ts`, `inflightByDiscordId`).
-4. The hub looks up the stored session id for that channel in SQLite and calls the SDK's `query()` with `resume` set, the session system prompt, and the hub MCP server attached.
-5. A typing indicator is sent while the SDK runs.
-6. The reply is posted in 2000 character chunks. Token usage is saved, including the last API call's input size, which is the real context window figure.
-7. If the result is empty or not a success, a short placeholder explaining the status is posted instead and an alert goes to `#debug`.
-8. A pinned embed in `#full` and `#lite` lists the open sessions, whether each is running, and how full its context is.
+| Calendar | Mail | A Claude chat |
+|---|---|---|
+| ![The agenda with a suggestion from an email](docs/screenshots/agenda.png) | ![The mail list, what needs me first](docs/screenshots/mail.png) | ![Claude asks a question in a chat](docs/screenshots/chat.png) |
 
-## MCP tools
+The screenshots are from an emulator and everything in them is invented.
 
-An in-process MCP server (`lib/mcp/server.ts`, Express with the Streamable HTTP transport on `127.0.0.1:7101/mcp`) is attached to every session. 54 tools:
+## How the AI is kept in its place
 
-- Discord, 42 (`lib/mcp/tools/discord.ts`, discord.js):
-  - messages (10): send, DM, edit, delete, get, read history, add/remove reaction, pin, unpin; send and DM can attach local files
-  - channels (9): list, get, create text/voice/category, rename, set topic, delete, set permission overwrites
-  - threads (5): create, archive, unarchive, lock, unlock
-  - roles (6): list, create, delete, edit, assign, remove
-  - members (6): list, get, set nickname, kick, ban, unban
-  - webhooks (3): create, list, delete
-  - misc (3): list guilds, get user, list permission names
-- Calendar, 12 (`lib/mcp/tools/calendar.ts`): events, today, tomorrow, week, deadlines, add, update, complete, uncomplete, delete, search, list calendars. Each one runs a CalDAV CLI over SSH with an argument array, so titles and descriptions are never parsed by a shell.
+Anyone can send me an email, so the AI that reads my email is allowed to do very little.
 
-Every tool call is logged to `#debug` with its arguments, deduplicated over 5 seconds.
+- It works in two steps, and each step has one tool. The first submits a label: how important the email is, a short summary, and a deadline if the email gives one. The second submits a suggestion for the calendar. Neither can send, move or delete anything. The code is short: [`agents.ts`](server/email/lib/agents.ts) and [`labeler.ts`](server/email/lib/labeler.ts).
+- The mailbox is opened read only, and the labels are kept in a separate database ([`mail_sync.py`](server/email/mail/mail_sync.py)). A wrong label can't lose an email.
+- A deadline becomes a suggestion in the calendar, like the lease in the first screenshot. The email AI can't put it there itself, it is added only if I tap Add ([`suggest.ts`](server/email/lib/suggest.ts)).
 
-The email classifier gets one more tool, `submit_verdict`, from a separate in-process SDK MCP server (`lib/email-verdict.ts`).
+This is about the email AI. A Claude chat that I start myself can use my computer, which is what it is for. When Claude has a question or a plan to approve, it shows up in the chat as a card and it waits for my answer.
 
-## Hooks endpoint and email classifier
+## Voice, on the phone's own AI chip
 
-`lib/hooks.ts` runs a `Bun.serve` endpoint on port 7100: `POST /hooks/agent` with a Bearer token, plus `GET /health`. The body names an agent from `agents/` and carries the message. Each agent is a folder with a system prompt, a routing file (which Discord channel gets its output) and a tool allowlist.
+I say a message instead of typing it, and the speech model runs on the phone. The model is Whisper large-v3-turbo. On the phone's CPU it would be too slow for this, so it runs on the NPU of a Galaxy S24, through an experimental backend of [whisper.cpp](https://github.com/ggml-org/whisper.cpp). A sentence of 4 seconds takes about 0.75 to 0.9 seconds.
 
-The `email` agent is fed by n8n workflows that trigger on new Gmail and Outlook mail. It runs on Haiku and must answer with a single `submit_verdict` call instead of text:
+Two things had to be patched, and both patches are in [`phone-app/native/whisper`](phone-app/native/whisper):
 
-- `junk`: the hub calls an n8n webhook that moves the message to junk or trash; nothing is posted.
-- `info`: summary posted to `#emails`.
-- `important`: summary posted with a ping.
-- `urgent`: posted with a ping and an URGENT prefix, then handed to the `#assistant` session as a new turn so it can act on it.
+- [`whisper-hexagon-kv-view.patch`](phone-app/native/whisper/whisper-hexagon-kv-view.patch): whisper.cpp stopped with an error on the NPU, because it copied a two-dimensional tensor into a one-dimensional view while converting it to 16-bit, and the NPU only converts between tensors of the same shape. The patch gives the view the same shape, over the same bytes.
+- [`ggml-hexagon-release-sessions.patch`](phone-app/native/whisper/ggml-hexagon-release-sessions.patch): after the app had been open for a while, the next dictation crashed it. The backend kept one session with the chip for as long as the app lived, and once that session went bad every later load failed too. The patch closes the session whenever the model is unloaded, so each load opens a new one.
 
-Having the model call a tool with an enum, instead of parsing its text, keeps the routing deterministic.
+[`ikowhisper.cpp`](phone-app/native/whisper/ikowhisper.cpp) connects this to the app. If the chip still fails, the app goes back to Google's speech recognizer instead of crashing. The Kotlin side is in [`voice/`](phone-app/app/src/main/java/com/ikohub/voice).
 
-## Stack
+## How the parts fit together
 
-TypeScript, Bun (`bun:sqlite`, `Bun.serve`, `Bun.spawn`), `@anthropic-ai/claude-agent-sdk`, `@modelcontextprotocol/sdk`, discord.js, Express, zod, yaml. n8n for the mail triggers.
-
-## Running it
-
-```bash
-bun install
-cp .env.example .env   # fill in the token and ids
-bun run hub.ts
+```mermaid
+flowchart LR
+    phone["Phone app<br>Kotlin, Compose"]
+    pc["PC agent (Rust)<br>Claude Code chats, screen,<br>files, terminal"]
+    server["Home server<br>calendar, email, wake-ups"]
+    mailbox["Mailbox"]
+    phone <-->|"Tailscale"| pc
+    phone <-->|"Tailscale"| server
+    mailbox -->|"read only"| server
 ```
 
-`config.yaml` sets the model for the hook agents and the hooks port. The bot needs the Message Content intent and Manage Channels in its guild; it finds `#full` and `#lite` by name and creates them if they are missing, while `#assistant` is routed by the id in `.env`. Sessions use the local Claude Code login. Session state lives in `data/hub.db`.
+- [`phone-app/`](phone-app) is the Android app. It keeps its own copy of the calendar and sets its own alarms, so a reminder doesn't need the server. The calendar is in [`agenda/`](phone-app/app/src/main/java/com/ikohub/agenda) and the mail tab in [`mail/`](phone-app/app/src/main/java/com/ikohub/mail).
+- [`pc-agent/`](pc-agent) runs on the PC, on Windows or Linux. It runs real Claude Code sessions, passes on what I write from the phone and sends their progress back. It also streams the screen and takes mouse and keyboard input.
+- [`server/email/`](server/email) copies the mailbox, labels each new email and finds the deadlines.
 
-## Design notes
+The phone reaches both over a private Tailscale network, with a token on every request.
 
-- **Session resume.** Each channel or thread maps to a Claude Code session id in SQLite (`lib/sessions-discord.ts`). Every turn resumes it, so a thread keeps its full history across turns and restarts of the bot.
-- **One turn at a time per channel.** Turns for the same channel or thread are chained through an in-process map of promises. Without it, two quick messages would both resume the same session id and run two Claude processes on one session file, which corrupts the JSONL transcript (or writes the row twice on the first turn).
-- **Long turns.** A typing indicator shows the turn has started, and an empty or failed result always produces a visible placeholder that names the cause (max turns, execution error, no result) rather than silence.
-- **Context size.** The SDK's result usage is summed over every API call in the agent loop, so it overstates the context. The hub also records the usage of the last assistant message, and `/context` and the embeds use that.
-- **Throttled alerts.** `lib/notify.ts` classifies errors (API status, auth, network, SDK) and posts at most one alert per class per minute to `#debug`.
-- **Executable pin.** If `CLAUDE_BIN` is set, it is passed to the SDK as `pathToClaudeCodeExecutable`. I added it for a Debian host where the SDK picked the wrong (musl) Claude Code build on its own.
-- **Slash commands** are registered per guild and only answered for the home guild and its owner, since other processes share the bot token.
+This is a cleaned copy of a private repository, so some parts are left out, including the server's own API (calendar, mail list and wake-ups). Addresses and names are placeholders. The app builds and its tests run without the rest, see [`phone-app/README.md`](phone-app/README.md).
 
-## Phone app
+## The earlier version
 
-Later I added a phone app so I don't need Discord for the main things. It has two parts:
+[`discord-bot/`](discord-bot) is where this started: a Discord bot that gave each thread its own Claude Code session. I switched it off in December 2026, when the app replaced it.
 
-- `phone-app/`: an Android app (Kotlin, Jetpack Compose) with a Claude tab for chatting with Claude Code sessions running on my PC or laptop (start a session, watch the transcript stream in, answer permission prompts as buttons, use "/" commands, attach files), plus remote screen control, file transfer and machine status.
-- `pc-agent/`: a Rust service on the Windows PC that the app talks to over Tailscale with a bearer token. It hosts the Claude Code sessions in a WezTerm mux, delivers phone messages through a `SessionStart` hook and each session's inbox instead of typing into the terminal, keeps a warm spare session ready, and streams transcripts to the phone over SSE.
+## Who made it
 
-Each folder has its own README with the modules and build steps.
+This is my app, built with AI coding agents (mostly Claude Code). My brother started the first version and wrote most of the PC agent. The calendar, the email and the voice input are mine.

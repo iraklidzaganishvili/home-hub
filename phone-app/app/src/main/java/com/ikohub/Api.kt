@@ -6,8 +6,11 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -16,10 +19,16 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** [hub] = the home server (machines list, Wake-on-LAN, files on the other machines, app updates); [pc] = pc-agent. */
-internal data class HubConfig(val hub: String, val pc: String, val token: String) {
+/**
+ * [pc] is the PC base in use. 1.17.0: pc dual-boots, so the settings hold two bases, [pcWindows] and [pcArch]
+ * (blank = no Arch side), and [PcHost] sets [pc] to whichever is booted. [laptop] is the laptop's own small agent, which
+ * only knows its system updates (blank = none); same token.
+ */
+internal data class HubConfig(val hub: String, val pc: String, val token: String,
+                              val pcArch: String = "", val pcWindows: String = pc, val laptop: String = "") {
     companion object {
-        val defaults get() = HubConfig(BuildConfig.HUB_URL, BuildConfig.PC_URL, BuildConfig.API_TOKEN)
+        val defaults get() = HubConfig(BuildConfig.HUB_URL, BuildConfig.PC_URL, BuildConfig.API_TOKEN, BuildConfig.PC_ARCH_URL,
+            laptop = BuildConfig.LAPTOP_URL)
     }
 }
 
@@ -59,6 +68,7 @@ internal class HubApi(private val config: HubConfig) {
             .readTimeout(UPLOAD_READ_TIMEOUT_S, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
+
     }
 
     fun request(base: String, vararg segments: String, query: Map<String, String> = emptyMap()): Request.Builder {
@@ -71,15 +81,39 @@ internal class HubApi(private val config: HubConfig) {
         return Request.Builder().url(url).header("Authorization", "Bearer $token")
     }
 
-    fun pc(vararg segments: String, query: Map<String, String> = emptyMap()): Request.Builder =
-        request(config.pc, "api", *segments, query = query)
-
-    suspend fun <T> execute(request: Request, read: (Response) -> T): T =
-        suspendCancellableCoroutine { continuation ->
+    /**
+     * Registers this phone's push listener on hub-api (`POST /api/phone`, [port]) or removes it ([port] null). Returns
+     * the HTTP status instead of throwing on an error status: 404/405 = a hub-api without push (fall back to polling).
+     */
+    suspend fun registerPhone(port: Int?): Int {
+        val builder = request(config.hub, "api", "phone")
+        val request = if (port == null) builder.delete().build() else
+            builder.post(JSONObject().put("port", port).toString().toRequestBody("application/json".toMediaType())).build()
+        return suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) = continuation.resume(response.use { it.code })
+            })
+        }
+    }
+
+    fun pc(vararg segments: String, query: Map<String, String> = emptyMap()): Request.Builder =
+        request(config.pc, "api", *segments, query = query)
+
+    /** A request to the PC got no answer: pc may have switched OS ([PcHost] checks). */
+    fun pcUnreachable(request: Request) {
+        if (request.url.host == config.pc.toHttpUrlOrNull()?.host) PcHost.nudge(config)
+    }
+
+    suspend fun <T> execute(request: Request, client: OkHttpClient = HubApi.client, read: (Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.callFor(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    if (!call.isCanceled()) pcUnreachable(request)
                     continuation.resumeWithException(e)
                 }
 
@@ -88,7 +122,7 @@ internal class HubApi(private val config: HubConfig) {
                         val value = response.use {
                             if (!it.isSuccessful) {
                                 val detail = runCatching { it.peekBody(4096).string() }.getOrNull()
-                                throw IOException(httpErrorMessage(it.code, detail))
+                                throw HttpStatusException(it.code, httpErrorMessage(it.code, detail))
                             }
                             read(it)
                         }
@@ -101,20 +135,41 @@ internal class HubApi(private val config: HubConfig) {
         }
 }
 
+/**
+ * Android closes the app's connections while it is in the background, and the first request on a kept one then fails:
+ * a read goes again on a new connection. Never a write: it may have arrived, and would count twice.
+ */
+internal fun OkHttpClient.callFor(request: Request): Call =
+    (if (request.method == "GET") newBuilder().retryOnConnectionFailure(true).build() else this).newCall(request)
+
+/** The server answered, with an error status: it was reached, so this is not a connection problem. */
+internal class HttpStatusException(val code: Int, message: String) : IOException(message)
+
 /** A user-facing message for a failed request; [body] is the server's `{"error": ...}` JSON, if any. */
 internal fun httpErrorMessage(code: Int, body: String?): String {
     val detail = body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }.orEmpty()
     return when {
         code == 401 -> "Access denied. Check the API token."
         code == 403 && detail.contains("outside the shared folders") -> "That item isn't shared with the phone."
-        code == 403 -> "Windows denied access to this item."
+        code == 403 -> "Access to this item was denied."
         code == 404 -> "The requested item was not found."
         code == 409 && detail.contains("in use") -> "The file is in use by another program."
-        code == 409 && detail.isNotBlank() -> detail.replaceFirstChar { it.uppercase() } + "."
+        code == 409 && detail.isNotBlank() -> detail.replaceFirstChar { it.uppercase() }.removeSuffix(".") + "."
         code == 409 -> "The PC is busy with another request."
         code == 400 && detail.isNotBlank() -> "The PC refused the request: $detail."
-        else -> "Server returned HTTP $code."
+        code >= 500 -> SERVER_PROBLEM
+        else -> "The server didn't accept the request."
     }
+}
+
+/** An answer of 5xx, for the screen; the code itself stays in [HttpStatusException.code]. */
+internal const val SERVER_PROBLEM = "The server had a problem. Try again in a moment."
+
+/** Why a call failed, for the screen: the servers' and the app's own sentences as they are, a lost connection in words (okhttp's name an address and a port). */
+internal fun plainError(error: Throwable, otherwise: String): String = when {
+    error is java.net.SocketException || error is java.net.UnknownHostException || error is java.io.InterruptedIOException ||
+        error is java.io.EOFException || error.cause is java.io.EOFException -> "Can't connect. Check that the PC is on and Tailscale is connected."
+    else -> error.message ?: otherwise
 }
 
 internal fun Response.bodyOrThrow() = body ?: throw IOException("The server returned an empty response.")

@@ -26,7 +26,7 @@ internal sealed interface MdBlock {
 internal enum class MdAlign { None, Left, Center, Right }
 
 internal data class MdSpan(val text: String, val bold: Boolean = false, val italic: Boolean = false,
-                           val code: Boolean = false, val link: String? = null)
+                           val code: Boolean = false, val link: String? = null, val strike: Boolean = false)
 
 internal object Markdown {
     /** reference app ClaudeTable / ClaudeVisualLayout limits. */
@@ -243,7 +243,10 @@ internal object Markdown {
         return out
     }
 
-    /** Inline spans: `code`, **bold**, *italic* / _italic_, [text](url), ![alt](url) as a link. Unclosed markers stay literal. */
+    /**
+     * Inline spans: `code`, **bold**, *italic* / _italic_, ~~strike~~, [text](url), ![alt](url) as a link, and (R2 2.3) a
+     * bare http(s) URL as a link of itself (trailing sentence punctuation left out). Unclosed markers stay literal.
+     */
     fun inline(text: String): List<MdSpan> {
         val out = mutableListOf<MdSpan>()
         val plain = StringBuilder()
@@ -274,6 +277,20 @@ internal object Markdown {
                     inline(text.substring(i + 1, end)).forEach { emit(it.copy(italic = true)) }
                     i = end + 1; continue
                 }
+            }
+            if (text.startsWith("~~", i)) {
+                val end = text.indexOf("~~", i + 2)
+                if (end > i + 2) {
+                    inline(text.substring(i + 2, end)).forEach { emit(it.copy(strike = true)) }
+                    i = end + 2; continue
+                }
+            }
+            if ((text.startsWith("https://", i) || text.startsWith("http://", i)) && (i == 0 || !text[i - 1].isLetterOrDigit())) {
+                var end = i
+                while (end < text.length && !text[end].isWhitespace() && text[end] !in "<>\"'`") end++
+                var url = text.substring(i, end).trimEnd('.', ',', ';', ':', '!', '?')
+                if (url.endsWith(")") && url.count { it == '(' } < url.count { it == ')' }) url = url.dropLast(1)
+                if (openable(url)) { emit(MdSpan(url, link = url)); i += url.length; continue }
             }
             // ![alt](url): never loaded (contract §1), shown as a link named alt.
             if (c == '!' && text.startsWith("![", i)) {

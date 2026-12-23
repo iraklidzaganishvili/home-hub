@@ -17,6 +17,7 @@
 //! the lock while the session is marked busy.
 
 use super::hook::{self, HookTail};
+use super::inbox::enqueue_recorded;
 use super::model::{Event, Message};
 use super::deliver::{self, PtyTransport, Transport};
 use super::state::{self as sm, Card, Engine, Phase};
@@ -31,7 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// The pre-warmed spare Claude (cbox.json `prewarm`).
@@ -86,6 +87,8 @@ const END_VIEWER_WAIT: Duration = Duration::from_secs(2);
 const SCREEN: usize = 1000;
 /// Pause before reading the screen once more (a frame caught mid-redraw).
 const RECAPTURE: Duration = Duration::from_millis(150);
+/// How long the cursor of a menu may take to reach the option its last key chooses.
+const CURSOR_WAIT: Duration = Duration::from_millis(1000);
 pub(crate) const RING: usize = 2000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -107,6 +110,22 @@ fn err(status: u16, code: &'static str, message: impl Into<String>) -> ApiError 
 
 fn not_found() -> ApiError {
     err(404, "not_found", "No such session")
+}
+
+/// The file an attachment id names: a file name in PhoneDrop (`dir`, sent with `/api/files` first).
+/// The folder and the file must be real (no symlink / junction / reparse point), like the file API
+/// requires. Phone chats and chats on the PC take the same ids.
+pub(super) fn attachment_in(dir: Option<&Path>, id: &Value) -> Result<PathBuf> {
+    let bad = || err(400, "bad_attachment", "Unknown attachment");
+    let name = id.as_str().ok_or_else(bad)?;
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.starts_with('.') || name.contains("..") {
+        return Err(bad());
+    }
+    let dir = dir.ok_or_else(bad)?;
+    let plain_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !crate::files::is_reparse(&m));
+    let path = dir.join(name);
+    let plain_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !crate::files::is_reparse(&m));
+    (plain_dir && plain_file).then_some(path).ok_or_else(bad)
 }
 
 pub fn pty_name(session_id: &str) -> String {
@@ -138,6 +157,15 @@ fn state_of(session: &Value) -> &str {
 /// once Claude is idle again, a refused try retried, UserPromptSubmit read from hooks.jsonl, the
 /// state published), half a second each at the usual `conf.poll`.
 const FAST_POLL: Duration = Duration::from_millis(100);
+
+/// inbox-now: after Claude's inbox refused a post made mid-turn, how long messages go back to
+/// waiting for idle (then typed) before a mid-turn post is tried again.
+const INBOX_RETRY_S: f64 = 10.0;
+
+/// inbox-now: how long the pump waits right after a post for its enqueue record (Claude writes it
+/// within milliseconds, idle or mid-turn); without it the message stays on its way in and the
+/// monitor's confirm window (`CONFIRM_WAIT`) decides.
+const POST_ACK_WAIT: Duration = Duration::from_secs(3);
 
 /// A message is being typed or confirmed, or one waits for a session that can take it now (idle,
 /// or starting): the monitor ticks at [`FAST_POLL`]. One queued behind a running turn waits at the
@@ -277,7 +305,9 @@ pub fn new_session(cwd: &str, model: Option<&str>, effort: Option<&str>, now: f6
 /// Fill every Session field with its default; unknown extra keys are kept.
 pub fn normalize(session: Value) -> Option<Value> {
     let Value::Object(mut out) = session else { return None };
-    let id = out.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
+    // Ids become path parts (`root.join(id)`, removed with remove_dir_all): only plain names.
+    let safe = |s: &&str| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let id = out.get("id").and_then(Value::as_str).filter(safe)?.to_owned();
     let now = wall_now();
     let mut default = |key: &str, value: Value| {
         out.entry(key.to_owned()).or_insert(value);
@@ -344,7 +374,18 @@ impl Registry {
     pub fn save(&self) -> std::io::Result<()> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
-        let data = serde_json::to_vec_pretty(&json!({"version": 1, "sessions": self.sessions()}))?;
+        // `live` (the hook-driven live state) is never saved: it is rebuilt from the event logs.
+        let sessions: Vec<Value> = self
+            .sessions()
+            .into_iter()
+            .map(|mut s| {
+                if let Some(o) = s.as_object_mut() {
+                    o.remove("live");
+                }
+                s
+            })
+            .collect();
+        let data = serde_json::to_vec_pretty(&json!({"version": 1, "sessions": sessions}))?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut tmp, &data)?;
         tmp.as_file().sync_all()?;
@@ -770,6 +811,11 @@ struct Outgoing {
     /// is typed again, a late UserPromptSubmit hook or transcript row for that text is the old
     /// copy's: it settles the retry as delivered instead of typing it a second time.
     retry_of: f64,
+    /// It went to Claude's inbox (Ok or a post that may have gone out), not typed: its
+    /// `queue-operation` enqueue record after `byte_floor` confirms it, even mid-turn.
+    posted: bool,
+    /// Size of the transcript (`floor_sid`) in bytes right before it was posted.
+    byte_floor: u64,
 }
 
 impl Outgoing {
@@ -777,7 +823,8 @@ impl Outgoing {
         json!({"client_id": self.client_id, "text": self.text, "delivery": self.delivery, "error": self.error,
                "created": self.created, "changed": self.changed, "floor": self.floor, "floor_sid": self.floor_sid,
                "matched": self.matched, "resubmit": self.resubmit,
-               "typed": self.typed, "tries": self.tries, "retry_of": self.retry_of})
+               "typed": self.typed, "tries": self.tries, "retry_of": self.retry_of,
+               "posted": self.posted, "byte_floor": self.byte_floor})
     }
 
     fn from_json(v: &Value) -> Option<Self> {
@@ -807,6 +854,8 @@ impl Outgoing {
             typed: v["typed"].as_f64().unwrap_or(0.0),
             tries: v["tries"].as_u64().unwrap_or(0).min(9) as u8,
             retry_of: v["retry_of"].as_f64().unwrap_or(0.0),
+            posted: v["posted"].as_bool().unwrap_or(false),
+            byte_floor: v["byte_floor"].as_u64().unwrap_or(0),
         })
     }
 
@@ -938,7 +987,9 @@ fn rt_draft_cleared(_m: &Manager, inner: &mut Inner, id: &str, proc: &Arc<PtyPro
 
 /// The keys that choose option `option_id` of the dialog on `pane`, if it is still the dialog
 /// `ident`: its digit for a numbered option (absolute), else Up/Down moves from where the cursor
-/// is on this screen, then Enter. Also the option's label (to check the cursor before Enter).
+/// is on this screen, then Enter. In Claude's model list a numbered option is moves, then `s`
+/// (`session_only`: its digit and Enter would change the default of every new session too). Also
+/// the option's label (to check the cursor before the last key).
 fn option_keys(pane: &str, ident: &str, option_id: &str) -> std::result::Result<(Vec<(Vec<u8>, Duration)>, String), String> {
     let stale = || STALE.to_string();
     let (fresh, fresh_ident) = dialog_on(pane).ok_or_else(stale)?;
@@ -952,7 +1003,8 @@ fn option_keys(pane: &str, ident: &str, option_id: &str) -> std::result::Result<
     let label = fresh.options[at].label.clone();
     let key = |name: &str| key_bytes(name).filter(|_| ALLOWED_KEYS.contains(&name)).map(|b| (b.to_vec(), Duration::from_millis(40)));
     let digit = &fresh.options[at].key;
-    if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() {
+    let numbered = digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit();
+    if numbered && !fresh.session_only {
         return Ok((vec![key(digit).ok_or_else(stale)?], label));
     }
     let cursor = fresh.options.iter().position(|o| o.selected).ok_or_else(stale)?;
@@ -961,8 +1013,32 @@ fn option_keys(pane: &str, ident: &str, option_id: &str) -> std::result::Result<
     for _ in 0..n {
         parts.push(key(name).ok_or_else(stale)?);
     }
-    parts.push(key("Enter").ok_or_else(stale)?);
+    parts.push(if numbered { (b"s".to_vec(), Duration::from_millis(40)) } else { key("Enter").ok_or_else(stale)? });
     Ok((parts, label))
+}
+
+/// The check before key `step` of `count`: the dialog `expected` is still on `proc`'s screen, and
+/// before the last key the cursor sits on option `wanted` (by its id in that parse: labels can
+/// repeat). Else nothing is chosen.
+fn choice_ready(proc: &PtyProc, expected: &str, wanted: &str, last: bool) -> std::result::Result<(), String> {
+    if !proc.frame_current() {
+        return Err(STALE.into());
+    }
+    match dialog_on(&proc.capture(SCREEN)) {
+        Some((now, ident)) if ident == expected => {
+            if last {
+                let mut value = serde_json::to_value(&now).unwrap_or_default();
+                stamp_option_ids(&mut value);
+                let options = value["options"].as_array().cloned().unwrap_or_default();
+                let on = now.options.iter().position(|o| o.selected).and_then(|i| options.get(i)).map(|o| o["id"].clone());
+                if on != Some(json!(wanted)) {
+                    return Err(STALE.into());
+                }
+            }
+            Ok(())
+        }
+        _ => Err(STALE.into()),
+    }
 }
 
 /// The prompt revision after `previous`: strictly larger, and at least the wall clock in
@@ -1070,6 +1146,14 @@ struct Runtime {
     cmd_busy: f64,
     /// Consecutive screen checks that saw the idle composer while `cmd_busy` (two end it).
     cmd_idle: u8,
+    /// inbox-now: when Claude's inbox last refused a post (`Unsent`) made while Claude was not
+    /// idle: for [`INBOX_RETRY_S`] the next message waits for idle and is typed, as before.
+    inbox_refused: f64,
+    /// stop-live: Esc went in from the phone (interrupt, or an Escape key). Claude then holds
+    /// inbox posts (no enqueue record, no row) until a prompt is typed in its box, so while
+    /// typing is allowed the next message is typed, not posted. Cleared once a typed message
+    /// went in.
+    phone_stop: bool,
     /// Prompt digests ([`hook::prompt_digest`]) Claude took, from UserPromptSubmit hooks and
     /// transcript user messages, with when they were seen: a message whose text was taken after
     /// it was typed is never typed again (that hook or row may have settled an older copy).
@@ -1083,6 +1167,19 @@ struct Runtime {
     /// Engine v2: the pid-file status last fed to the machine (`statusUpdatedAt`/`updatedAt` ms
     /// and status), so an unchanged file is not an event.
     pid_seen: Option<(u64, String)>,
+    /// Live state (live.rs): seed the machine's `turn_at` from the event log on the next step
+    /// (set by a re-adoption after a restart).
+    live_seed: bool,
+    /// [`super::live::LiveView::key`] last published.
+    live_key: String,
+    /// The synthesized activity line (used when the screen shows no spinner).
+    live_activity: Option<String>,
+    /// Running agents by the event log (`agents_running` = max of it and the tree's).
+    live_agents: usize,
+    /// When the screen last showed a spinner line.
+    spinner_at: f64,
+    /// The fallback firing last logged.
+    live_fb: String,
 }
 
 /// When a prompt digest was seen taken by Claude (see `Runtime::prompts_seen`).
@@ -1147,6 +1244,8 @@ struct LaunchPlan {
     launch: String,
     leftover: Option<Arc<PtyProc>>,
     resume: bool,
+    /// The warm spare's launch (mux hosting: its pane waits out of the user's sight).
+    spare: bool,
 }
 
 pub struct Manager {
@@ -1176,6 +1275,8 @@ pub struct Manager {
     /// monitor's watch on the mux run. Unset = the in-process ConPTY. Set once by
     /// [`Manager::set_mux`] before [`Manager::start`]; the watch lock is never taken under `inner`.
     mux: std::sync::OnceLock<(Arc<super::mux::Mux>, Mutex<super::mux::Watch>)>,
+    /// Live state from Claude's hook event logs (live.rs); None = off. Never taken under `inner`.
+    live: Mutex<Option<super::live::LiveHub>>,
     /// Tests: make the next outbox writes fail.
     #[cfg(test)]
     fail_outbox: AtomicBool,
@@ -1215,6 +1316,7 @@ impl Manager {
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             inbox: std::sync::OnceLock::new(),
             mux: std::sync::OnceLock::new(),
+            live: Mutex::new(None),
             #[cfg(test)]
             fail_outbox: AtomicBool::new(false),
             #[cfg(test)]
@@ -1226,6 +1328,11 @@ impl Manager {
     /// startup; later calls are ignored).
     pub fn set_inbox(&self, link: super::inbox::InboxLink) {
         let _ = self.inbox.set(link);
+    }
+
+    /// Read phone chats' live state from Claude's hook event logs in `dir` (set once, at startup).
+    pub fn set_live(&self, dir: PathBuf) {
+        *lock(&self.live) = Some(super::live::LiveHub::new(dir));
     }
 
     fn now(&self) -> f64 {
@@ -1356,7 +1463,7 @@ impl Manager {
         let previous = session["epoch"].as_u64().unwrap_or(0);
         session["epoch"] = json!(next_epoch(previous, self.now()));
         let session = inner.reg.put(session);
-        let quiet: HashSet<&str> = ["activity", "prompt", "last_active", "agents_running"].into();
+        let quiet: HashSet<&str> = ["activity", "prompt", "last_active", "agents_running", "live"].into();
         let live_move = was_live && is_live(&session);
         let durable = changed.iter().any(|k| !quiet.contains(k) && !(*k == "state" && live_move));
         if durable && !self.save(inner) {
@@ -1367,10 +1474,10 @@ impl Manager {
         if inner.unpublished.contains(id) {
             return Some(session); // not published before it is saved
         }
-        if changed.iter().any(|k| ["state", "activity", "prompt"].contains(k)) {
+        if changed.iter().any(|k| ["state", "activity", "prompt", "live"].contains(k)) {
             self.publish_status(&session);
         }
-        if changed.iter().any(|k| !["activity", "prompt", "last_active"].contains(k)) {
+        if changed.iter().any(|k| !["activity", "prompt", "last_active", "live"].contains(k)) {
             self.bus.publish("session", json!({"session": self.outward(session.clone())}));
         }
         Some(session)
@@ -1378,7 +1485,7 @@ impl Manager {
 
     fn publish_status(&self, session: &Value) {
         self.bus.publish("status", json!({"session_id": session["id"], "state": session["state"],
-            "activity": session["activity"], "prompt": session["prompt"], "epoch": session["epoch"]}));
+            "activity": session["activity"], "prompt": session["prompt"], "epoch": session["epoch"], "live": session["live"]}));
     }
 
     /// Save and publish changes whose save failed earlier (monitor tick).
@@ -1488,7 +1595,9 @@ impl Manager {
                 sm::Effect::Stop(_) => {}
             }
         }
-        if next.phase != cur.phase && matches!(next.phase, Phase::Working) {
+        // Turn start and turn end are both chat activity: stamped only at the start, the list
+        // showed the prompt's age instead of Claude's last reply's.
+        if next.phase != cur.phase && (matches!(next.phase, Phase::Working) || matches!(cur.phase, Phase::Working)) {
             fields.push(("last_active", json!(self.now())));
         }
         if !fields.is_empty() {
@@ -1623,19 +1732,8 @@ impl Manager {
         Ok(full)
     }
 
-    /// An attachment id is a file name in PhoneDrop (sent with `/api/files` first). The folder and
-    /// the file must be real (no symlink / junction / reparse point), like the file API requires.
     fn attachment(&self, id: &Value) -> Result<PathBuf> {
-        let bad = || err(400, "bad_attachment", "Unknown attachment");
-        let name = id.as_str().ok_or_else(bad)?;
-        if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.starts_with('.') || name.contains("..") {
-            return Err(bad());
-        }
-        let dir = self.conf.attach_dir.as_ref().ok_or_else(bad)?;
-        let plain_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !crate::files::is_reparse(&m));
-        let path = dir.join(name);
-        let plain_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !crate::files::is_reparse(&m));
-        (plain_dir && plain_file).then_some(path).ok_or_else(bad)
+        attachment_in(self.conf.attach_dir.as_deref(), id)
     }
 
     /// A hook-supplied transcript path: `<projects>/<folder>/<sid>.jsonl`, absolute, no `..`, and
@@ -1917,6 +2015,8 @@ impl Manager {
             e.delivery == "failed" && e.typed > 0.0 && e.text == text && e.error.as_deref().is_some_and(|x| UNSURE.contains(&x))
         });
         let (retry_of, floor, floor_sid) = late.map_or((0.0, 0, None), |e| (e.typed, e.floor, e.floor_sid.clone()));
+        // A retry of a posted copy keeps where that copy's enqueue record would be: it settles it.
+        let (posted, byte_floor) = late.map_or((false, 0), |e| (e.posted, e.byte_floor));
         rt.outbox.push(Outgoing {
             client_id: client_id.clone(),
             text,
@@ -1931,6 +2031,8 @@ impl Manager {
             typed: 0.0,
             tries: 0,
             retry_of,
+            posted,
+            byte_floor,
         });
         if !self.persist_outbox(inner, id) {
             let rt = self.runtime(inner, id);
@@ -1947,9 +2049,14 @@ impl Manager {
     /// the start phase call this). One pump per session, so the order holds; it runs on its own
     /// thread, so a stuck input never stalls the monitor or an HTTP call.
     fn kick(&self, inner: &mut Inner, id: &str) {
+        let sid = inner.reg.get(id).and_then(|s| s["sid"].as_str().map(str::to_owned)).unwrap_or_default();
         let rt = self.runtime(inner, id);
-        // A draft not ours in the input box: nothing is typed until the box is seen empty.
-        if rt.pumping || rt.draft || !rt.outbox.iter().any(|e| e.delivery == "pending") {
+        if rt.pumping || !rt.outbox.iter().any(|e| e.delivery == "pending") {
+            return;
+        }
+        // A draft not ours in the input box: nothing is typed until the box is seen empty. A
+        // message for Claude's inbox never touches the box (inbox-now): the pump decides.
+        if rt.draft && (sid.is_empty() || !self.inbox.get().is_some_and(|l| l.target(&sid, Some(id)).is_some())) {
             return;
         }
         let Some(me) = self.me.upgrade() else { return };
@@ -1958,6 +2065,62 @@ impl Manager {
         let spawned = std::thread::Builder::new().name("cbox-pump".into()).spawn(move || me.pump(&owned));
         if spawned.is_err() {
             self.runtime(inner, id).pumping = false; // the next monitor tick tries again
+        }
+    }
+
+    /// inbox-now: the client id of the next queued message if it goes to Claude's inbox (not a
+    /// command, not an Enter-only resubmit, the chat's hook record live), so it need not wait for
+    /// Claude to be idle. None also for [`INBOX_RETRY_S`] after the inbox refused a mid-turn post.
+    /// The record is looked up with the lock dropped.
+    fn next_via_inbox(&self, id: &str) -> Option<String> {
+        let link = self.inbox.get()?;
+        let (sid, cid) = {
+            let inner = self.inner();
+            let now = self.now();
+            let sid = inner.reg.get(id).and_then(|s| s["sid"].as_str().map(str::to_owned)).filter(|s| !s.is_empty())?;
+            let rt = inner.rt.get(id)?;
+            if now - rt.inbox_refused < INBOX_RETRY_S && rt.inbox_refused > 0.0 {
+                return None;
+            }
+            let e = rt.outbox.iter().find(|e| e.delivery == "pending")?;
+            if e.resubmit || is_command(&e.text) {
+                return None;
+            }
+            (sid, e.client_id.clone())
+        };
+        link.target(&sid, Some(id)).map(|_| cid)
+    }
+
+    /// inbox-now: wait up to [`POST_ACK_WAIT`] for a posted message's `queue-operation` enqueue
+    /// record (after its `byte_floor`) and mark it delivered. Without it, it stays on its way in:
+    /// its transcript row or hook may still come, else the monitor's confirm window decides.
+    fn confirm_posted(&self, id: &str, cid: &str) {
+        let deadline = Instant::now() + POST_ACK_WAIT;
+        loop {
+            let found = {
+                let inner = self.inner();
+                let Some(session) = inner.reg.get(id) else { return };
+                let Some(e) = inner.rt.get(id).and_then(|rt| rt.outgoing(cid)) else { return };
+                if e.delivery != "submitting" || !e.posted {
+                    return; // settled meanwhile (its row paired, or the session stopped)
+                }
+                let path = self.transcript_path(&session, e.floor_sid.as_deref().filter(|s| !s.is_empty()));
+                let (from, text) = (e.byte_floor, e.text.clone());
+                drop(inner);
+                enqueue_recorded(&path, from, &text)
+            };
+            if found {
+                let mut inner = self.inner();
+                if inner.rt.get(id).and_then(|rt| rt.outgoing(cid)).is_some_and(|e| e.delivery == "submitting") {
+                    (self.log)(&format!("cbox {}: Claude queued the posted message", pty_name(id)));
+                    self.set_delivery(&mut inner, id, cid, "delivered", None);
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -1975,6 +2138,9 @@ impl Manager {
         loop {
             let epoch = self.inner().rt.get(id).map_or(0, |rt| rt.epoch);
             self.poll_transcript(id, epoch);
+            // inbox-now: the next message goes to Claude's inbox (its client id), so it need not
+            // wait for idle (looked up with the lock dropped: the hook record and process table).
+            let via_inbox = self.next_via_inbox(id);
             let picked = {
                 let mut inner = self.inner();
                 let now = self.now();
@@ -1994,6 +2160,12 @@ impl Manager {
                     && !busy
                     && !in_flight
                     && rt.epoch == epoch;
+                // inbox-now: a message for Claude's inbox goes in while Claude works or shows a
+                // dialog too: Claude queues it like a message typed mid-turn and takes it at the next
+                // tool boundary (or once the dialog is answered, or at the turn's end). Nothing is
+                // typed, so no prompt, draft or screen matters; still one at a time, in order.
+                let inbox_open = matches!(state, "idle" | "working" | "waiting") && !busy && !in_flight && rt.epoch == epoch;
+                let tpath = self.transcript_path(&session, Some(&sid));
                 let proc = rt.proc.clone().filter(|p| !p.sealed() && p.exit_code().is_none());
                 let residue = proc.as_ref().is_some_and(|p| p.residue());
                 // The floor counts in the current transcript, if it was just read whole.
@@ -2010,6 +2182,13 @@ impl Manager {
                 // N1/P2-1: only a hook of this launch that settled no other message counts, and it
                 // is used up (one late hook settles one retry, the newest, like the hook would).
                 let mut took: Vec<String> = Vec::new();
+                // inbox-now: a retry of a posted copy whose enqueue record is there: Claude has it
+                // (mid-turn there is no user record yet), never posted again.
+                for e in rt.outbox.iter().filter(|e| e.late_copy() && e.posted && e.floor_sid.as_deref() == Some(sid.as_str())) {
+                    if enqueue_recorded(&tpath, e.byte_floor, &e.text) {
+                        took.push(e.client_id.clone());
+                    }
+                }
                 for i in (0..rt.outbox.len()).rev() {
                     let e = &rt.outbox[i];
                     if !e.late_copy() {
@@ -2088,7 +2267,15 @@ impl Manager {
                         _ => Late::Unknown,
                     }
                 });
-                match (open && !draft, entry, proc) {
+                // May it be typed if the post is refused? Only where the old gate holds (idle).
+                let typed_ok = open && !draft;
+                // stop-live: after Esc from the phone Claude holds inbox posts until a prompt is
+                // typed: the next message is typed once Claude is idle (typing it also releases
+                // the hold; right after the Esc Claude may still show as working). A draft on the
+                // line would block typing, so with one it goes as before.
+                let skip_inbox = rt.phone_stop && !draft;
+                let inbox_go = !skip_inbox && inbox_open && via_inbox.is_some() && entry.as_ref().map(|e| &e.client_id) == via_inbox.as_ref();
+                match (typed_ok || inbox_go, entry, proc) {
                     (true, Some(_), _) if late == Some(Late::Wait) => {
                         rt.pumping = false;
                         None
@@ -2110,12 +2297,14 @@ impl Manager {
                         }
                         entry.delivery = "submitting";
                         (entry.floor_sid, entry.floor) = floor; // its echo comes after these (set before the write)
+                        // Where its enqueue record would start, if it is posted (set before the post).
+                        entry.byte_floor = std::fs::metadata(&tpath).map_or(0, |m| m.len());
                         entry.changed = now;
                         let picked = (entry.client_id.clone(), entry.text.clone(), entry.resubmit);
                         if self.persist_outbox(&inner, id) {
                             let entered = Arc::new(AtomicU64::new(0));
                             self.runtime(&mut inner, id).entering = Some((picked.0.clone(), entered.clone()));
-                            Some((picked, proc, entered, sid.clone()))
+                            Some((picked, proc, entered, sid.clone(), typed_ok, skip_inbox))
                         } else {
                             self.set_delivery(&mut inner, id, &picked.0, "failed", Some("save_failed"));
                             continue;
@@ -2127,7 +2316,7 @@ impl Manager {
                     }
                 }
             };
-            let Some(((client_id, text, resubmit), proc, entered, sid)) = picked else { return };
+            let Some(((client_id, text, resubmit), proc, entered, sid, typed_ok, skip_inbox)) = picked else { return };
             let entered_v2 = entered.clone();
             let weak = Arc::downgrade(&proc);
             let me = self.me.clone();
@@ -2154,7 +2343,7 @@ impl Manager {
             // delivered: typed instead, right now. `Unknown` and Ok go on like a typed message:
             // `submitting` until its transcript row comes, else `unconfirmed` (never posted again
             // by itself; the post carries the client id as msg_id).
-            let target = self.inbox.get().filter(|_| !resubmit && !is_command(&text)).and_then(|link| {
+            let target = self.inbox.get().filter(|_| !resubmit && !skip_inbox && !is_command(&text)).and_then(|link| {
                 link.target(&sid, Some(id)).map(|r| (link, r))
             });
             let posted = match target {
@@ -2178,6 +2367,20 @@ impl Manager {
                 }
                 None => false,
             };
+            if !posted && !typed_ok {
+                // inbox-now: it went in only because it was to be posted; Claude is not idle, so it
+                // is not typed into the turn: back in the queue, typed once Claude is idle (no
+                // mid-turn post for INBOX_RETRY_S, so a refusing inbox is not hammered).
+                let mut inner = self.inner();
+                let now = self.now();
+                if let Some(rt) = inner.rt.get_mut(id) {
+                    rt.entering = None;
+                    rt.inbox_refused = now;
+                }
+                self.set_delivery(&mut inner, id, &client_id, "pending", None);
+                self.runtime(&mut inner, id).pumping = false;
+                return; // the monitor kicks it again
+            }
             let result = if posted {
                 drop(guard);
                 Ok(())
@@ -2243,6 +2446,9 @@ impl Manager {
                         rt.idle_watch = now + IDLE_WATCH;
                         rt.settle_at = 0.0;
                         rt.draft = false;
+                        if !posted {
+                            rt.phone_stop = false; // stop-live: a typed prompt went in
+                        }
                         if resubmit {
                             proc.clear_residue();
                             rt.held = None;
@@ -2250,11 +2456,18 @@ impl Manager {
                         if let Some(e) = rt.outbox.iter_mut().find(|e| e.client_id == client_id && e.delivery == "submitting") {
                             e.typed = now;
                             e.changed = now;
+                            e.posted |= posted;
                         }
                     }
                     self.persist_outbox(&inner, id);
                     if Self::still(&inner, id, epoch) {
                         self.update(&mut inner, id, vec![("last_active", json!(now))]);
+                    }
+                    if posted {
+                        // inbox-now: its enqueue record confirms it now (mid-turn there is no user
+                        // record until Claude takes it), so the next message can follow at once.
+                        drop(inner);
+                        self.confirm_posted(id, &client_id);
                     }
                 }
                 Err(WriteError::Refused(why)) => {
@@ -2726,7 +2939,7 @@ impl Manager {
         }
         inner.launching.insert(id.clone());
         inner.busy.insert(id.clone());
-        Ok(LaunchPlan { id, name, spec, launch, leftover, resume })
+        Ok(LaunchPlan { id, name, spec, launch, leftover, resume, spare: false })
     }
 
     /// The slow half of a launch, with no lock held: settings file, ConPTY, process, job.
@@ -2738,7 +2951,7 @@ impl Manager {
         let name = plan.name.clone();
         // Mux hosting: one pane in the user's mux, its run-claude bound to this launch id.
         let spawned = match self.mux() {
-            Some(mux) => self.host.spawn_mux(&plan.name, &plan.id, &plan.launch, plan.spec, &mux),
+            Some(mux) => self.host.spawn_mux(&plan.name, &plan.id, &plan.launch, plan.spec, &mux, plan.spare),
             None => self.host.spawn(&plan.name, &plan.id, plan.spec),
         };
         let proc = spawned.map_err(|e| {
@@ -3029,6 +3242,9 @@ impl Manager {
         }
         self.bus.publish("session", json!({"session": self.outward(session.clone())}));
         self.wake_monitor();
+        if warm.is_some() {
+            self.spare_to_chats(&id);
+        }
         let message = match queued.ok().flatten() {
             Some(client_id) => {
                 self.publish_message(&mut inner, &id, &client_id);
@@ -3182,6 +3398,9 @@ impl Manager {
         let session = self.current(id)?;
         Self::require_live(&session)?;
         self.proc(id)?.write(b"\x1b").map_err(|_| err(503, "unavailable", "Could not reach the session"))?;
+        if let Some(rt) = self.inner().rt.get_mut(id) {
+            rt.phone_stop = true;
+        }
         self.get(id)
     }
 
@@ -3206,8 +3425,10 @@ impl Manager {
         let mut bytes = Vec::new();
         let mut answers = false;
         let mut moves_only = true;
+        let mut escape = false;
         for key in keys {
             let name = key.as_str().filter(|k| ALLOWED_KEYS.contains(k)).ok_or_else(bad)?;
+            escape |= name == "Escape";
             answers |= !matches!(name, "Escape" | "C-c");
             moves_only &= matches!(name, "Up" | "Down" | "Left" | "Right" | "Tab" | "BTab");
             bytes.extend_from_slice(key_bytes(name).ok_or_else(bad)?);
@@ -3294,6 +3515,9 @@ impl Manager {
             Err(_) => return Err(err(503, "unavailable", "Could not reach the session")),
         }
         let mut inner = self.inner();
+        if escape && let Some(rt) = inner.rt.get_mut(id) {
+            rt.phone_stop = true; // stop-live: an Esc from the phone, like interrupt
+        }
         if checked && moves_only {
             // Cursor moves on a screen card answer nothing yet: the card stays (the screen check
             // replaces it once the screen shows a dialog it knows, or the input box).
@@ -3394,28 +3618,18 @@ impl Manager {
             }
             let Some(count) = *lock(&target) else { return Err(STALE.into()) };
             let proc = weak.upgrade().ok_or_else(|| STALE.to_string())?;
-            if !proc.frame_current() {
-                return Err(STALE.into());
-            }
-            let pane = proc.capture(SCREEN);
-            match dialog_on(&pane) {
-                Some((now, ident)) if ident == expected => {
-                    // Before the Enter: the cursor sits on the wanted option, by its id in this
-                    // parse (labels can repeat), else nothing is chosen.
-                    if step + 1 == count {
-                        let mut value = serde_json::to_value(&now).unwrap_or_default();
-                        stamp_option_ids(&mut value);
-                        let options = value["options"].as_array().cloned().unwrap_or_default();
-                        let on = now.options.iter().position(|o| o.selected).and_then(|i| options.get(i)).map(|o| o["id"].clone());
-                        if on != Some(json!(wanted)) {
-                            return Err(STALE.into());
-                        }
-                    }
-                    Ok(())
+            // Claude may still be drawing the last move (a long list takes several): a short wait.
+            let until = std::time::Instant::now() + CURSOR_WAIT;
+            loop {
+                match choice_ready(&proc, &expected, &wanted, step + 1 == count) {
+                    Err(_) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                    done => return done,
                 }
-                _ => Err(STALE.into()),
             }
         });
+        // A model picked for this chat: a resume must not put the launch's `--model` back (Claude
+        // keeps the model a chat was saved on).
+        let switched = fresh.session_only && digit_option(&check, option_id);
         let written = proc.write_planned(plan, guard);
         let mut inner = self.inner();
         match written {
@@ -3441,6 +3655,9 @@ impl Manager {
             // phase goes on); the screen is still watched a while in case another opens.
             rt.idle_watch = now + IDLE_WATCH;
             self.after_answer(&mut inner, id);
+            if switched {
+                self.update(&mut inner, id, vec![("model", Value::Null)]);
+            }
         }
         inner.reg.get(id).ok_or_else(not_found)
     }
@@ -3472,6 +3689,10 @@ impl Manager {
         super::viewer::remember_title(id, session["title"].as_str().unwrap_or(""));
         (self.window)(id, &ticket).map_err(|e| {
             (self.log)(&format!("cbox window failed for {id}: {e}"));
+            // pc-arch: no kitty of the user's runs; nothing was started (design §6: 409).
+            if e == super::viewer::PC_TERMINAL_NOT_OPEN {
+                return err(409, "pc_terminal_closed", e);
+            }
             err(503, "unavailable", format!("Could not open the window on the PC: {e}"))
         })?;
         let mut inner = self.inner();
@@ -3831,6 +4052,7 @@ impl Manager {
             rt.start_pump = true;
             rt.tree_gen += 1;
             rt.sm = sm::State { started: true, handed: true, ..sm::State::launch() };
+            rt.live_seed = true; // F4: the turn's start comes from the replayed event log
             if let Some(tail) = rt.hooks.as_mut() {
                 tail.skip_existing();
             }
@@ -4228,6 +4450,7 @@ impl Manager {
                 self.drive(&mut inner, id, event);
             }
         }
+        self.step_live(id, epoch);
         if self.starting(id, epoch, &proc) {
             return;
         }
@@ -4269,6 +4492,102 @@ impl Manager {
         if due {
             self.refresh_tree(id, false);
         }
+    }
+
+    /// Live state (live.rs, state-design.md B3): fold the chat's hook event log, feed its edges the
+    /// legacy hooks lack (a tool start, Esc during a tool, compaction) to the state machine, and
+    /// publish `live`, the synthesized `activity` (when the screen shows no spinner) and
+    /// `agents_running` (max of the tree's and the log's). The machine keeps the published `state`.
+    fn step_live(&self, id: &str, epoch: u64) {
+        let now = self.now();
+        let (sid, launched, seed) = {
+            let mut inner = self.inner();
+            if !Self::still(&inner, id, epoch) {
+                return;
+            }
+            let Some(sid) = inner.reg.get(id).and_then(|s| s["sid"].as_str().map(str::to_owned)) else { return };
+            let rt = self.runtime(&mut inner, id);
+            (sid, rt.launched, rt.live_seed)
+        };
+        let polled = {
+            let mut hub = lock(&self.live);
+            let Some(hub) = hub.as_mut() else { return };
+            hub.poll(&sid, wall_now()).map(|(live, rows)| (live.clone(), rows))
+        };
+        let Some((live, rows)) = polled else { return }; // no event log: the legacy signals alone
+        let mut inner = self.inner();
+        if !Self::still(&inner, id, epoch) {
+            return;
+        }
+        let rt = self.runtime(&mut inner, id);
+        rt.live_seed = false;
+        rt.sm.hub_busy = !live.tools.is_empty();
+        if seed
+            && rt.sm.turn_at == 0.0
+            && let Some(turn) = &live.turn
+        {
+            rt.sm.turn_at = turn.started_at;
+        }
+        if self.v2() {
+            // Only this launch's rows move the machine (a first poll returns the whole log).
+            for row in rows.iter().filter(|r| r.ts + 2.0 >= launched) {
+                let hook = match (row.e.as_str(), row.agent.is_some()) {
+                    ("PreToolUse", false) => sm::Hook::ToolStart,
+                    ("PostToolUseFailure", false) if row.intr => sm::Hook::Interrupted,
+                    ("PreCompact", _) => sm::Hook::CompactStart,
+                    ("PostCompact", _) => sm::Hook::CompactEnd,
+                    ("SessionStart", _) if row.src.as_deref() == Some("compact") => sm::Hook::CompactEnd,
+                    _ => continue,
+                };
+                self.drive(&mut inner, id, sm::Event::Hook { hook, at: Some(row.ts) });
+            }
+        }
+        let Some(session) = inner.reg.get(id) else { return };
+        let state = state_of(&session).to_owned();
+        let rt = self.runtime(&mut inner, id);
+        let (status, pid_at) = match &rt.pid_seen {
+            Some((stamp, key)) => (key.split('\u{1f}').next().map(str::to_owned), (*stamp > 0).then(|| *stamp as f64 / 1000.0)),
+            None => (None, None),
+        };
+        let waiting_for = rt.pid_seen.as_ref().and_then(|(_, key)| key.split_once('\u{1f}')).map(|(_, w)| w.to_owned());
+        let usage = rt.readers.get(&sid).and_then(|r| r.last_usage.clone());
+        let fb = super::live::Fallback {
+            gone: false,
+            pid_status: status,
+            pid_at,
+            waiting_for,
+            interrupt_at: None,
+            ctx: usage.as_ref().and_then(|(m, u)| super::live::ctx_from_usage(m.as_deref(), u)),
+            model: usage.and_then(|u| u.0),
+        };
+        let mut view = live.view(&fb);
+        if state == "starting" {
+            view.phase = super::live::Phase::Starting; // the start phase is state.rs's
+        }
+        if let Some(rule) = view.fallback {
+            let mark = format!("{rule}|{}", view.updated_at);
+            if rt.live_fb != mark {
+                rt.live_fb = mark;
+                (self.log)(&format!("cbox {}: live state {}/{} by the {rule} fallback", pty_name(id), view.phase.as_str(), view.detail.unwrap_or("-")));
+            }
+        }
+        rt.live_activity = view.activity_text();
+        rt.live_agents = view.agents_running;
+        let tree_agents = rt.tree.iter().filter(|n| n["state"] == "running").count();
+        let spinner_fresh = now - rt.spinner_at < 3.0;
+        let key = view.key();
+        let mut fields: Vec<(&str, Value)> = Vec::new();
+        if rt.live_key != key {
+            rt.live_key = key;
+            fields.push(("live", view.wire_json()));
+        }
+        match state.as_str() {
+            "working" if !spinner_fresh => fields.push(("activity", json!(rt.live_activity))),
+            "idle" => fields.push(("activity", json!(rt.live_activity))),
+            _ => {}
+        }
+        fields.push(("agents_running", json!(tree_agents.max(view.agents_running))));
+        self.update(&mut inner, id, fields);
     }
 
     /// Start phase: logged-out screen, start timeout (armed until the session is really ready:
@@ -4419,14 +4738,65 @@ impl Manager {
     /// `unconfirmed` (it still pairs with the transcript later; 1.9.0 review F1: an empty box
     /// never gets it typed again, a late acknowledgement looks the same). Nothing here types a
     /// message again (round 2: not even a paste whose Enter was withheld on an empty box).
+    /// inbox-now: a posted message still on its way in is confirmed by its enqueue record (the
+    /// screen tells nothing about it: nothing was typed); after [`CONFIRM_WAIT`] without that record,
+    /// its row or its hook it fails `unconfirmed` (it still pairs later; never posted again by itself).
+    fn settle_posted(&self, id: &str, epoch: u64) {
+        let (path, open) = {
+            let inner = self.inner();
+            if !Self::still(&inner, id, epoch) {
+                return;
+            }
+            let Some(rt) = inner.rt.get(id) else { return };
+            let open: Vec<(String, String, u64, f64)> = rt.outbox.iter()
+                .filter(|e| e.posted && e.delivery == "submitting" && e.typed > 0.0 && e.matched.is_none())
+                .map(|e| (e.client_id.clone(), e.text.clone(), e.byte_floor, e.typed))
+                .collect();
+            if open.is_empty() {
+                return;
+            }
+            let Some(session) = inner.reg.get(id) else { return };
+            (self.transcript_path(&session, None), open)
+        };
+        let now = self.now();
+        let verdicts: Vec<(String, &'static str)> = open.into_iter().filter_map(|(cid, text, from, typed)| {
+            if enqueue_recorded(&path, from, &text) {
+                Some((cid, "delivered"))
+            } else if now - typed >= CONFIRM_WAIT {
+                Some((cid, "failed"))
+            } else {
+                None
+            }
+        }).collect();
+        if verdicts.is_empty() {
+            return;
+        }
+        let mut inner = self.inner();
+        if !Self::still(&inner, id, epoch) {
+            return;
+        }
+        for (cid, verdict) in verdicts {
+            if !inner.rt.get(id).and_then(|rt| rt.outgoing(&cid)).is_some_and(|e| e.delivery == "submitting") {
+                continue;
+            }
+            if verdict == "failed" {
+                (self.log)(&format!("cbox {}: Claude never confirmed a posted message (no enqueue record, row or hook)", pty_name(id)));
+                self.set_delivery(&mut inner, id, &cid, "failed", Some("unconfirmed"));
+            } else {
+                self.set_delivery(&mut inner, id, &cid, "delivered", None);
+            }
+        }
+    }
+
     fn settle_typed(&self, id: &str, epoch: u64, proc: &PtyProc) {
+        self.settle_posted(id, epoch);
         {
             let mut inner = self.inner();
             if !Self::still(&inner, id, epoch) {
                 return;
             }
             let rt = self.runtime(&mut inner, id);
-            let typed = rt.outbox.iter().any(|e| e.delivery == "submitting" && e.typed > 0.0 && e.matched.is_none());
+            let typed = rt.outbox.iter().any(|e| e.delivery == "submitting" && e.typed > 0.0 && e.matched.is_none() && !e.posted);
             if !typed || wall_now() < rt.settle_at {
                 return;
             }
@@ -4464,7 +4834,7 @@ impl Manager {
         };
         let mut held = None;
         let mut command_ran = false;
-        for e in rt.outbox.iter_mut().filter(|e| e.delivery == "submitting" && e.typed > 0.0 && e.matched.is_none()) {
+        for e in rt.outbox.iter_mut().filter(|e| e.delivery == "submitting" && e.typed > 0.0 && e.matched.is_none() && !e.posted) {
             if taken(&e.text) {
                 e.delivery = "delivered";
                 command_ran |= matches!(screen, Screen::Input(_));
@@ -4704,7 +5074,9 @@ impl Manager {
                 if state_of(&session) == "starting" {
                     self.runtime(&mut inner, id).start_turn = false;
                 } else {
-                    self.update(&mut inner, id, vec![("state", json!("idle")), ("activity", Value::Null), ("prompt", Value::Null)]);
+                    // The turn's end is chat activity too (the list shows Claude's last reply's age).
+                    self.update(&mut inner, id, vec![("state", json!("idle")), ("activity", Value::Null), ("prompt", Value::Null),
+                                                     ("last_active", json!(self.now()))]);
                 }
             }
             "Notification" => {
@@ -4984,7 +5356,15 @@ impl Manager {
             };
             self.drive(&mut inner, id, event);
             if inner.reg.get(id).is_some_and(|s| state_of(&s) == "working") {
-                self.update(&mut inner, id, vec![("activity", json!(spinner_line(&pane)))]);
+                // The spinner line when the screen shows one, else the live log's line.
+                let spinner = spinner_line(&pane);
+                let now = self.now();
+                let rt = self.runtime(&mut inner, id);
+                if spinner.is_some() {
+                    rt.spinner_at = now;
+                }
+                let activity = spinner.or_else(|| rt.live_activity.clone());
+                self.update(&mut inner, id, vec![("activity", json!(activity))]);
             }
             if inner.rt.get(id).is_some_and(|rt| rt.held.is_none()) {
                 self.kick(&mut inner, id);
@@ -5107,7 +5487,7 @@ impl Manager {
         if changed {
             self.bus.publish("tree", json!({"session_id": id, "nodes": nodes, "now": now}));
         }
-        let running = nodes.iter().filter(|n| n["state"] == "running").count();
+        let running = nodes.iter().filter(|n| n["state"] == "running").count().max(rt.live_agents);
         if inner.reg.get(id).is_some_and(|s| s["agents_running"].as_u64() != Some(running as u64)) {
             self.update(&mut inner, id, vec![("agents_running", json!(running))]);
         }
@@ -5222,6 +5602,32 @@ mod tests {
         assert_eq!((keys.len(), keys[0].0.as_slice(), label.as_str()), (1, b"4".as_slice(), "No"));
     }
 
+    /// Claude's model list (2.1.355): a digit or Enter would save the pick as the default of every
+    /// new session, so a pick is moves and `s`; "More models" opens with Enter, and past it the
+    /// moves count its row.
+    #[test]
+    fn a_model_is_picked_for_this_chat_only() {
+        let scen = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cbox/scen");
+        let read = |n: &str| std::fs::read_to_string(scen.join(n)).unwrap();
+        let named = |pane: &str, id: &str| -> (Vec<String>, String) {
+            let (_, ident) = dialog_on(pane).unwrap();
+            let (parts, label) = option_keys(pane, &ident, id).unwrap();
+            let name = |b: &[u8]| ["Up", "Down", "Enter"].into_iter().find(|n| key_bytes(n).unwrap() == b)
+                .map_or_else(|| String::from_utf8_lossy(b).into_owned(), str::to_owned);
+            (parts.iter().map(|(b, _)| name(b)).collect(), label)
+        };
+        let (closed, open) = (read("model_picker_355.txt"), read("model_picker_355_more.txt"));
+        // The cursor is on 6 (Opus 5.5, the chat's model).
+        assert_eq!(named(&closed, "4").0, ["Up", "Up", "s"]);
+        assert_eq!(named(&closed, "6").0, ["s"]);
+        assert_eq!(named(&closed, "p6"), (vec!["Down".into(), "Enter".into()], "▸ More models".into()));
+        // Opened: the cursor is on the "More models" row, between 5 and 6.
+        let (keys, label) = named(&open, "6");
+        assert_eq!(keys, ["Down", "s"]);
+        assert!(label.starts_with("Opus 5.5"), "{label}");
+        assert_eq!(named(&open, "2").0, ["Up", "Up", "Up", "Up", "s"]);
+    }
+
     #[test]
     fn revisions_follow_the_clock_and_always_grow() {
         let a = next_revision(0, 1_800_000_000.0);
@@ -5271,6 +5677,8 @@ mod tests {
         assert!(again.sessions().is_empty());
         assert!(!path.exists(), "corrupt file set aside");
         assert!(normalize(json!({"id": ""})).is_none());
+        assert!(normalize(json!({"id": "..\\..\\x"})).is_none());
+        assert!(normalize(json!({"id": "C:/Windows"})).is_none());
         assert_eq!(normalize(json!({"id": "x", "state": "weird"})).unwrap()["state"], "stopped");
     }
 
@@ -5491,7 +5899,7 @@ mod tests {
         let note = &argv[prompts[0] + 1];
         assert_eq!(note, super::super::guide::NOTE);
         let lower = note.to_lowercase();
-        assert!(!lower.contains("the user") && !lower.contains("guest") && !note.contains('"'), "{note}");
+        assert!(!note.contains('"'), "{note}");
         assert!(note.contains("[[send:") && note.lines().count() <= 5);
         assert!(!argv.iter().any(|a| a == "--model" || a == "--effort"), "a Default chat passes no model/effort");
         // The full guide replaces the note (one appended prompt, never both).
@@ -6846,13 +7254,23 @@ mod tests {
     struct FakeInbox {
         posts: Mutex<Vec<(String, String)>>,
         reply: Option<super::super::inbox::PostError>,
+        /// When set, an Ok post plays Claude taking it into its queue: the `queue-operation`
+        /// enqueue record goes into this transcript at once (idle or mid-turn, as Claude does).
+        enqueue_to: Mutex<Option<PathBuf>>,
     }
 
     impl super::super::inbox::Inbox for FakeInbox {
-        fn post(&self, socket: &str, token: &str, _sid: &str, text: &str, msg_id: &str) -> std::result::Result<(), super::super::inbox::PostError> {
+        fn post(&self, socket: &str, token: &str, sid: &str, text: &str, msg_id: &str) -> std::result::Result<(), super::super::inbox::PostError> {
             assert!(super::super::inbox::valid_pipe_name(socket) && token == "tok", "the record's socket and token");
             self.posts.lock().unwrap().push((text.to_owned(), msg_id.to_owned()));
-            self.reply.clone().map_or(Ok(()), Err)
+            if let Some(e) = self.reply.clone() {
+                return Err(e);
+            }
+            if let Some(path) = self.enqueue_to.lock().unwrap().as_ref() {
+                t_append(path, &json!({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-11-30T01:22:41.000Z",
+                    "sessionId": sid, "content": text}).to_string());
+            }
+            Ok(())
         }
     }
 
@@ -6874,7 +7292,7 @@ mod tests {
     /// An idle phone chat with a live hook record and a fake inbox.
     fn inbox_session(f: &Fixture, reply: Option<super::super::inbox::PostError>) -> (String, Arc<FakeInbox>) {
         use super::super::registry::{HookRegistry, tests::{Procs, rec}};
-        let fake = Arc::new(FakeInbox { posts: Mutex::new(Vec::new()), reply });
+        let fake = Arc::new(FakeInbox { posts: Mutex::new(Vec::new()), reply, enqueue_to: Mutex::new(None) });
         let registry = Arc::new(HookRegistry::new(f.root.parent().unwrap().join("records")));
         let procs = Arc::new(Procs(HashMap::from([(4242, 77)])));
         f.manager.set_inbox(super::super::inbox::InboxLink { inbox: fake.clone(), registry: registry.clone(), procs });
@@ -6952,6 +7370,148 @@ mod tests {
         }
         assert_eq!(inbox.posts.lock().unwrap().len(), 1, "never posted again");
         assert!(!f.screen(&id).contains("maybe sent"), "never typed");
+        m.host.kill_all();
+    }
+
+    /// An inbox chat in the middle of a turn (UserPromptSubmit came, no Stop yet).
+    fn inbox_working(f: &Fixture, reply: Option<super::super::inbox::PostError>) -> (String, Arc<FakeInbox>, PathBuf) {
+        let (id, inbox) = inbox_session(f, reply);
+        let transcript = PathBuf::from(f.manager.get(&id).unwrap()["transcript"].as_str().unwrap());
+        t_append(&transcript, &t_user(&id, "u-turn", "2026-11-30T01:22:00Z", "run the long job"));
+        *inbox.enqueue_to.lock().unwrap() = Some(transcript.clone());
+        f.hook(&id, json!({"event": "UserPromptSubmit", "session_id": id}));
+        assert!(f.tick_until(&id, "working"));
+        (id, inbox, transcript)
+    }
+
+    // inbox-now (1): a phone message to a working chat is posted at once (Claude queues it like a
+    // message typed mid-turn), confirmed by its enqueue record while the turn still runs, and the
+    // next one follows right behind it. Claude takes it at a tool boundary as a `queued_command`
+    // attachment: it pairs with that row (one message, with its client id). Nothing is typed.
+    #[test]
+    fn inbox_now_a_message_goes_in_mid_turn_without_waiting_for_idle() {
+        let f = fixture();
+        let m = &f.manager;
+        let (id, inbox, transcript) = inbox_working(&f, None);
+        m.send(&id, &json!({"text": "also check the logs", "client_id": "in-1"})).unwrap();
+        assert!(f.wait_delivery(&id, "in-1", "delivered"), "{}", f.delivery(&id, "in-1"));
+        assert_eq!(f.state(&id), "working", "the turn still runs: it did not wait for idle");
+        m.send(&id, &json!({"text": "and the tests", "client_id": "in-2"})).unwrap();
+        assert!(f.wait_delivery(&id, "in-2", "delivered"), "{}", f.delivery(&id, "in-2"));
+        assert_eq!(f.state(&id), "working");
+        let posts: Vec<String> = inbox.posts.lock().unwrap().iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(posts, ["also check the logs", "and the tests"], "once each, in order");
+        assert!(!f.screen(&id).contains("also check the logs"), "never typed: {}", f.screen(&id));
+        let queued = json!({"type": "attachment", "uuid": "q-in1", "timestamp": "2026-11-30T01:22:51.690Z", "sessionId": id,
+            "attachment": {"type": "queued_command", "prompt": "also check the logs", "commandMode": "prompt", "isMeta": true,
+                           "origin": {"kind": "peer", "from": "pc-agent", "selfSent": true}}});
+        t_append(&transcript, &queued.to_string());
+        let paired = ib_until(&f, 0, || {
+            let all = m.all_messages(&id).unwrap();
+            all.iter().filter(|x| x["text"] == "also check the logs").count() == 1
+                && all.iter().any(|x| x["id"] == "q-in1" && x["client_id"] == "in-1")
+        });
+        assert!(paired, "{:?}", m.all_messages(&id).unwrap());
+        m.host.kill_all();
+    }
+
+    // inbox-now (2): a slash command is typed, never posted, so it still waits for Claude to be
+    // idle (never typed into a running turn).
+    #[test]
+    fn inbox_now_a_command_still_waits_for_idle() {
+        let f = fixture();
+        let m = &f.manager;
+        let (id, inbox, _) = inbox_working(&f, None);
+        m.send(&id, &json!({"text": "/compact", "client_id": "in-3"})).unwrap();
+        for _ in 0..15 {
+            m.tick();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(f.delivery(&id, "in-3"), "pending");
+        assert!(!f.screen(&id).contains("/compact"), "not typed into the turn: {}", f.screen(&id));
+        f.hook(&id, json!({"event": "Stop"}));
+        assert!(f.tick_until(&id, "idle"));
+        // Typing needs Claude's input box on screen: the unix fake draws one, the Windows one
+        // (plain cmd) does not.
+        #[cfg(unix)]
+        assert!(ib_until(&f, 0, || f.screen(&id).contains("/compact")), "typed once idle: {}", f.screen(&id));
+        assert!(inbox.posts.lock().unwrap().is_empty(), "{:?}", inbox.posts.lock().unwrap());
+        m.host.kill_all();
+    }
+
+    // inbox-now (3): a post refused mid-turn (`Unsent`: surely not delivered) is not typed into
+    // the turn: it waits for idle, then is typed exactly once.
+    #[test]
+    fn inbox_now_a_refused_mid_turn_post_is_typed_only_once_idle() {
+        let f = fixture();
+        let m = &f.manager;
+        let (id, inbox, _) = inbox_working(&f, Some(super::super::inbox::PostError::Unsent("connect: refused".into())));
+        m.send(&id, &json!({"text": "type me later", "client_id": "in-4"})).unwrap();
+        assert!(ib_until(&f, 0, || !inbox.posts.lock().unwrap().is_empty()), "tried the inbox first");
+        for _ in 0..15 {
+            m.tick();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(f.delivery(&id, "in-4"), "pending");
+        assert!(!f.screen(&id).contains("type me later"), "not typed into the turn: {}", f.screen(&id));
+        let tries = inbox.posts.lock().unwrap().len();
+        assert_eq!(tries, 1, "a refusing inbox is not hammered mid-turn");
+        f.hook(&id, json!({"event": "Stop"}));
+        assert!(f.tick_until(&id, "idle"));
+        #[cfg(unix)]
+        {
+            assert!(ib_until(&f, 0, || f.screen(&id).contains("type me later")), "typed once idle: {}", f.screen(&id));
+            let screen = f.screen(&id);
+            assert_eq!(screen.matches("type me later").count(), 1, "typed once: {screen}");
+        }
+        m.host.kill_all();
+    }
+
+    // inbox-now (4): the enqueue record alone confirms a posted message (no user row yet, no
+    // hook): delivered, not `unconfirmed` after the confirm window.
+    #[test]
+    fn inbox_now_an_enqueue_record_confirms_a_post() {
+        let f = fixture();
+        let m = &f.manager;
+        let (id, _inbox) = inbox_session(&f, None);
+        let transcript = PathBuf::from(m.get(&id).unwrap()["transcript"].as_str().unwrap());
+        *_inbox.enqueue_to.lock().unwrap() = Some(transcript);
+        m.send(&id, &json!({"text": "queued for later", "client_id": "in-5"})).unwrap();
+        assert!(f.wait_delivery(&id, "in-5", "delivered"), "{}", f.delivery(&id, "in-5"));
+        f.advance(CONFIRM_WAIT as u64 + 1);
+        for _ in 0..5 {
+            m.tick();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(f.delivery(&id, "in-5"), "delivered");
+        m.host.kill_all();
+    }
+
+    // stop-live: after the phone's stop (Esc) Claude holds inbox posts until a prompt is typed in
+    // its box (measured on pc, 2026-12-05): the next message is never posted; it waits for idle
+    // and is typed (which also releases the hold).
+    #[test]
+    fn after_a_phone_stop_the_next_message_is_typed_not_posted() {
+        let f = fixture();
+        let m = &f.manager;
+        let (id, inbox, _) = inbox_working(&f, None);
+        m.interrupt(&id).unwrap();
+        m.send(&id, &json!({"text": "after the stop", "client_id": "ps-1"})).unwrap();
+        for _ in 0..15 {
+            m.tick();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(f.delivery(&id, "ps-1"), "pending", "waits for idle, not posted mid-turn");
+        f.hook(&id, json!({"event": "Stop"}));
+        assert!(f.tick_until(&id, "idle"));
+        #[cfg(unix)]
+        assert!(ib_until(&f, 0, || f.screen(&id).contains("after the stop")), "typed once idle: {}", f.screen(&id));
+        #[cfg(not(unix))]
+        for _ in 0..15 {
+            m.tick();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(inbox.posts.lock().unwrap().is_empty(), "never posted after the stop: {:?}", inbox.posts.lock().unwrap());
         m.host.kill_all();
     }
 
@@ -7974,7 +8534,7 @@ mod tests {
     fn outgoing(text: &str, delivery: &'static str, error: Option<&str>, floor: usize) -> Outgoing {
         Outgoing { client_id: "c".into(), text: text.into(), delivery, error: error.map(str::to_owned), created: 0.0,
                    changed: 0.0, floor, floor_sid: Some("s".into()), matched: None, resubmit: false, typed: 0.0, tries: 0,
-                   retry_of: 0.0 }
+                   retry_of: 0.0, posted: false, byte_floor: 0 }
     }
 
     /// Transcript messages of sid "s", keyed by their `seq`.

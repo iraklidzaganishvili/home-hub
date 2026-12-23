@@ -1,4 +1,4 @@
-// 1.9.0 review fixes, round 2 (Codex re-review of fe7be95, reports/rv/codex-engine2.md): never
+// 1.9.0 review fixes, round 2 (Codex re-review of fe7be95): never
 // type a message twice, never type into a draft the user left in Claude's input box, and when unsure
 // type nothing. A child of `sessions::tests` (by `include!`), so it uses that module's fixtures and
 // the fake claude (tests/fixtures/cbox/fake/claude.py).
@@ -32,7 +32,7 @@ fn plant_unconfirmed(m: &Manager, id: &str, cid: &str, text: &str, floor_sid: Op
     rt.outbox.retain(|e| e.client_id != cid);
     rt.outbox.push(Outgoing { client_id: cid.into(), text: text.into(), delivery: "failed", error: Some("unconfirmed".into()),
                               created: now - 40.0, changed: now - 20.0, floor: 0, floor_sid, matched: None, resubmit: false,
-                              typed: now - 30.0, tries: 0, retry_of: 0.0 });
+                              typed: now - 30.0, tries: 0, retry_of: 0.0, posted: false, byte_floor: 0 });
 }
 
 /// F1a: a same-id retry (the phone's Retry) of a copy whose Enter went in is typed only when its
@@ -89,7 +89,7 @@ fn fx5_a_recovered_attempt_is_ambiguous_and_its_retry_is_not_typed_blindly() {
         let rt = m.runtime(&mut inner, &id);
         rt.outbox.push(Outgoing { client_id: "w-1".into(), text: "crash words".into(), delivery: "submitting", error: None,
                                   created: now - 40.0, changed: now - 30.0, floor: 0, floor_sid: Some(sid), matched: None,
-                                  resubmit: false, typed: 0.0, tries: 0, retry_of: 0.0 });
+                                  resubmit: false, typed: 0.0, tries: 0, retry_of: 0.0, posted: false, byte_floor: 0 });
         assert!(m.persist_outbox(&inner, &id));
         m.recover_outboxes(&mut inner); // what a restart does with the saved outbox
     }
@@ -248,7 +248,7 @@ fn fx8_quick_keys_with_a_card_revision_need_that_dialog_on_screen() {
     m.host.kill_all();
 }
 
-// ------------------------------------------------------------------ round 3 (reports/rv/codex-final1.md)
+// ------------------------------------------------------------------ round 3
 
 /// Round 3 P1 (sessions.rs:2133): the user's Enter on the PC submits our paste and the monitor pairs
 /// its transcript row while the writer still waits to press its own Enter. The writer then finds

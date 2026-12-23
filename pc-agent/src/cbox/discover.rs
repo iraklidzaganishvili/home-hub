@@ -66,9 +66,15 @@ pub struct ComputerSession {
     pub status: Option<String>,
     /// Pid file `waitingFor` (e.g. "input needed").
     pub waiting_for: Option<String>,
+    /// Unix ms (pid file `statusUpdatedAt`): the live state's fallbacks compare it with hook rows.
+    #[serde(skip)]
+    pub status_updated_at: Option<u64>,
     pub pane_id: Option<u64>,
     pub attach: Attach,
     pub transcript: PathBuf,
+    /// `#rrggbb` of its kitty tab on the PC (tmux mode, tabcolor.rs).
+    #[serde(skip)]
+    pub tab_color: Option<String>,
 }
 
 // ------------------------------------------------------------------ transcript titles
@@ -166,6 +172,11 @@ pub fn is_interactive_cli(e: &PidEntry) -> bool {
 /// Does `pid`'s parent chain reach [`TERMINAL_HOST`] within [`MAX_HOPS`]? A parent created after its
 /// child is a reused pid and stops the walk.
 pub fn under_wezterm(pid: u32, table: &HashMap<u32, &ProcInfo>, procs: &dyn ProcTable) -> bool {
+    under_host(pid, table, procs, TERMINAL_HOST)
+}
+
+/// Does `pid`'s parent chain reach a process named `host` within [`MAX_HOPS`]? (See [`under_wezterm`].)
+pub fn under_host(pid: u32, table: &HashMap<u32, &ProcInfo>, procs: &dyn ProcTable, host: &str) -> bool {
     let mut cur = pid;
     let mut child_created = procs.created(pid);
     for _ in 0..MAX_HOPS {
@@ -181,7 +192,7 @@ pub fn under_wezterm(pid: u32, table: &HashMap<u32, &ProcInfo>, procs: &dyn Proc
         {
             return false;
         }
-        if prow.name.eq_ignore_ascii_case(TERMINAL_HOST) {
+        if prow.name.eq_ignore_ascii_case(host) {
             return true;
         }
         cur = parent;
@@ -190,8 +201,14 @@ pub fn under_wezterm(pid: u32, table: &HashMap<u32, &ProcInfo>, procs: &dyn Proc
     false
 }
 
-/// The pid-file entries that are computer sessions (before pane mapping).
+/// The pid-file entries that are computer sessions (before pane mapping), on Windows: under WezTerm.
 pub fn candidates(entries: &[PidEntry], own_pids: &HashSet<u32>, procs: &dyn ProcTable) -> Vec<PidEntry> {
+    candidates_in(entries, own_pids, procs, Some(TERMINAL_HOST))
+}
+
+/// [`candidates`] whose chain reaches a process named `host`; None = any terminal (Linux: kitty,
+/// tmux, anything; the pane comes from the process chain, see `tmuxpane::chain_bind`).
+pub fn candidates_in(entries: &[PidEntry], own_pids: &HashSet<u32>, procs: &dyn ProcTable, host: Option<&str>) -> Vec<PidEntry> {
     let rows = procs.processes();
     let table = pidfile::by_pid(&rows);
     let mut seen = HashSet::new();
@@ -201,7 +218,7 @@ pub fn candidates(entries: &[PidEntry], own_pids: &HashSet<u32>, procs: &dyn Pro
         .filter(|e| e.pid.is_some_and(|p| !own_pids.contains(&p)))
         .filter(|e| e.session_id.as_deref().is_some_and(pidfile::valid_session_id))
         .filter(|e| pidfile::alive(e, &table, procs))
-        .filter(|e| under_wezterm(e.pid.unwrap_or(0), &table, procs))
+        .filter(|e| host.is_none_or(|h| under_host(e.pid.unwrap_or(0), &table, procs, h)))
         .filter(|e| seen.insert(e.session_id.clone()))
         .cloned()
         .collect()
@@ -337,32 +354,28 @@ pub fn discover(
     let panes = wez.as_ref().and_then(|w| w.list().ok()).unwrap_or_default();
     let mut text = |id: u64| wez.as_ref().and_then(|w| w.get_text(id, FALLBACK_LINES).ok()).map(|l| l.join("\n"));
     let mapped = map_panes(&infos, &panes, &mut text);
-    chats
-        .into_iter()
-        .zip(infos)
-        .zip(paths)
-        .zip(mapped)
-        .map(|(((e, info), transcript), pane_id)| {
-            let sid = e.session_id.clone().unwrap_or_default();
-            let name = info
-                .title()
-                .map(str::to_string)
-                .or_else(|| e.name.clone().filter(|n| !n.is_empty()))
-                .unwrap_or_else(|| "Claude chat".into());
-            ComputerSession {
-                id: format!("pc-{sid}"),
-                session_id: sid,
-                pid: e.pid.unwrap_or(0),
-                name,
-                cwd: e.cwd.clone().unwrap_or_default(),
-                started_at: e.started_at,
-                updated_at: e.updated_at,
-                status: e.status.clone(),
-                waiting_for: e.waiting_for.clone(),
-                pane_id,
-                attach: if pane_id.is_some() { Attach::Ok } else { Attach::ReadOnly },
-                transcript,
-            }
-        })
-        .collect()
+    chats.iter().zip(&infos).zip(paths).zip(mapped).map(|(((e, info), transcript), pane_id)| session_of(e, info, transcript, pane_id)).collect()
+}
+
+/// The [`ComputerSession`] of pid-file entry `e` (titles `info`, transcript at `transcript`), mapped to
+/// `pane_id` (None = `read_only`).
+pub fn session_of(e: &PidEntry, info: &TitleInfo, transcript: PathBuf, pane_id: Option<u64>) -> ComputerSession {
+    let sid = e.session_id.clone().unwrap_or_default();
+    let name = info.title().map(str::to_string).or_else(|| e.name.clone().filter(|n| !n.is_empty())).unwrap_or_else(|| "Claude chat".into());
+    ComputerSession {
+        id: format!("pc-{sid}"),
+        session_id: sid,
+        pid: e.pid.unwrap_or(0),
+        name,
+        cwd: e.cwd.clone().unwrap_or_default(),
+        started_at: e.started_at,
+        updated_at: e.updated_at,
+        status: e.status.clone(),
+        waiting_for: e.waiting_for.clone(),
+        status_updated_at: e.status_updated_at,
+        pane_id,
+        attach: if pane_id.is_some() { Attach::Ok } else { Attach::ReadOnly },
+        transcript,
+        tab_color: None,
+    }
 }

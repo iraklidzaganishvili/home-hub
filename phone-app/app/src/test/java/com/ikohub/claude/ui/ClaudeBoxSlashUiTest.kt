@@ -1,5 +1,9 @@
 package com.ikohub.claude.ui
 
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
@@ -57,9 +61,10 @@ class ClaudeBoxSlashUiTest : CBoxUiTestBase() {
         click("/context")
         assertTrue(fake.calls.toString(), "send s1 /context" in fake.calls)
         assertEquals("", composer().editValue())
-        // ↖ always puts it in the field.
+        // R3: a long-press always puts it in the field (the per-row ↖ key is gone).
         type("/mo")
-        rule.onNodeWithContentDescription("Put /model in the message field").performClick(); idle()
+        assertEquals(0, rule.onAllNodesWithContentDescription("Put /model in the message field").fetchSemanticsNodes().size)
+        rule.onNodeWithText("/model").performTouchInput { longClick() }; idle()
         assertEquals("/model ", composer().editValue())
     }
 

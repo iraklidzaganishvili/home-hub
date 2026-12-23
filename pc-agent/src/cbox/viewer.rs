@@ -28,6 +28,11 @@
 //! Client → server frames: `[kind u8][len u16 BE][payload]`; kind 0 = hello JSON, 1 = input bytes,
 //! 2 = resize (cols u16 BE, rows u16 BE), 3 = auth JSON. Server → client: the proof line, then raw
 //! terminal output.
+//!
+//! Linux (pc-arch, [`unix`]): the same tickets, handshake and frames over a unix socket
+//! (`$XDG_RUNTIME_DIR/home-hub/view.sock`, dir 0700, socket 0600, peer uid checked with `SO_PEERCRED`
+//! on both sides), and the window is a new tab in the user's running kitty (`kitty @ launch --type=tab`),
+//! never a new kitty, tmux server or tmux session. No kitty running: `show` answers 409.
 
 use super::pty::PtyProc;
 use crate::term::{INPUT_RATE, Logger, MAX_VIEWERS, TokenBucket, valid_session_id};
@@ -1220,6 +1225,624 @@ mod win {
 #[cfg(windows)]
 pub use win::{open_window, spawn_server, view_main};
 
+// ------------------------------------------------------------------ Linux (pc-arch): unix socket, client, kitty tab
+
+/// The phone's message when no kitty runs on the PC: Show on PC never starts a terminal.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const PC_TERMINAL_NOT_OPEN: &str = "Open a terminal on the PC first, then tap again.";
+
+/// pc-arch (the Linux design notes §6): the same broker over a unix socket, and the viewer opened
+/// as a new tab in the user's running kitty (`kitty @ launch --type=tab`), never a new kitty, tmux server or
+/// tmux session. Why a kitty tab and not `tmux new-window` in the session the user looks at: his tmux has
+/// the status bar off and no keys but Alt+Q (= `kill-session`), so a new window would cover his pane
+/// with no way back, and Alt+Q there would kill his own shell or Claude with it. A kitty tab sits
+/// beside his tabs; closing it (Alt+Q outside tmux-pane is kitty's `close_window`) ends only the viewer.
+#[cfg(unix)]
+pub mod unix {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::Semaphore;
+
+    /// Env the opener sets in the tab (`--env`): the broker's socket path.
+    pub const SOCK_ENV: &str = "HOME_HUB_VIEW_SOCK";
+    /// the user's kitty.conf `listen_on unix:/tmp/kitty-main-{kitty_pid}`.
+    pub const KITTY_SOCKET_PREFIX: &str = "kitty-main-";
+    const KITTY_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn my_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// `$XDG_RUNTIME_DIR/home-hub/view.sock`, else `<state base>/home-hub/view/view.sock` (only absolute
+    /// bases count).
+    pub fn socket_path() -> Option<PathBuf> {
+        if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return Some(run.join("home-hub").join("view.sock"));
+        }
+        let base = PathBuf::from(super::super::registry::state_base()?);
+        Some(base.join("home-hub").join("view").join("view.sock"))
+    }
+
+    /// The socket's dir is a real dir (no symlink) owned by us with no group/other bits.
+    fn private_dir(dir: &Path) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !meta.is_dir() || meta.uid() != my_uid() || meta.mode() & 0o077 != 0 {
+            return Err(format!("{} is not a private dir of ours", dir.display()));
+        }
+        Ok(())
+    }
+
+    /// A unix socket file owned by us (not a symlink).
+    fn our_socket(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == my_uid())
+    }
+
+    /// Create the 0700 dir (tightening one of ours), remove a stale socket only if nothing answers on
+    /// it, bind, chmod 0600.
+    fn bind(path: &Path) -> std::io::Result<UnixListener> {
+        let dir = path.parent().filter(|d| path.is_absolute() && !d.as_os_str().is_empty()).ok_or_else(|| std::io::Error::other("socket path must be absolute"))?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.is_dir()
+            && meta.uid() == my_uid()
+            && meta.mode() & 0o077 != 0
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        private_dir(dir).map_err(std::io::Error::other)?;
+        if std::fs::symlink_metadata(path).is_ok() {
+            if !our_socket(path) {
+                return Err(std::io::Error::other(format!("{} exists and is not our socket", path.display())));
+            }
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "another agent serves the PC window"));
+            }
+            std::fs::remove_file(path)?;
+        }
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    }
+
+    /// Bind `path` now (fails if another agent answers there) and serve it until the runtime stops:
+    /// at most [`MAX_CONNECTIONS`] at once, a peer whose uid (`SO_PEERCRED`) is not ours is dropped
+    /// before a byte is read, every other connection goes to [`serve_conn`].
+    pub fn spawn_server(
+        path: &Path,
+        tickets: Arc<Tickets>,
+        lookup: Lookup,
+        log: Logger,
+        available: Arc<AtomicBool>,
+    ) -> std::io::Result<tokio::task::JoinHandle<()>> {
+        let listener = bind(path)?;
+        available.store(true, Ordering::SeqCst);
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        Ok(tokio::spawn(async move {
+            let mut delay = Duration::from_millis(250);
+            loop {
+                let Ok(permit) = slots.clone().acquire_owned().await else { return };
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => {
+                        if !available.swap(true, Ordering::SeqCst) {
+                            log("cbox viewer socket: listening again");
+                        }
+                        delay = Duration::from_millis(250);
+                        stream
+                    }
+                    Err(e) => {
+                        if available.swap(false, Ordering::SeqCst) {
+                            log(&format!("cbox viewer socket: accept failed, retrying: {e}"));
+                        }
+                        drop(permit);
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
+                };
+                if stream.peer_cred().map(|c| c.uid()).ok() != Some(my_uid()) {
+                    log("cbox viewer socket: refused a peer of another user");
+                    continue;
+                }
+                let (tickets, lookup, log) = (tickets.clone(), lookup.clone(), log.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = serve_conn(stream, tickets, lookup, log.clone()).await {
+                        log(&format!("cbox viewer: {e}"));
+                    }
+                    drop(permit);
+                });
+            }
+        }))
+    }
+
+    /// Connect to the broker: the dir must be ours and private, the file our socket, and the listener
+    /// (`SO_PEERCRED`) of our uid before any byte is sent. The handshake then makes the server prove
+    /// the ticket first.
+    pub async fn dial(path: &Path) -> Result<UnixStream, &'static str> {
+        let dir = path.parent().filter(|_| path.is_absolute()).ok_or("[home hub: bad socket path]")?;
+        if private_dir(dir).is_err() || !our_socket(path) {
+            return Err("[home hub: pc-agent is not running]");
+        }
+        let stream = UnixStream::connect(path).await.map_err(|_| "[home hub: pc-agent is not running]")?;
+        if stream.peer_cred().map(|c| c.uid()).ok() != Some(my_uid()) {
+            return Err("[home hub: the PC window socket is not pc-agent's]");
+        }
+        Ok(stream)
+    }
+
+    /// The tty in raw mode while it lives; restored on drop (every return path of [`view`]).
+    struct RawTty {
+        fd: i32,
+        saved: libc::termios,
+    }
+
+    impl RawTty {
+        fn enter(fd: i32) -> Option<Self> {
+            // SAFETY: termios is plain data; tcgetattr fills it or fails (then it is not used).
+            let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+                return None;
+            }
+            let mut raw = saved;
+            // SAFETY: cfmakeraw/tcsetattr on a termios read from this fd.
+            unsafe { libc::cfmakeraw(&mut raw) };
+            (unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } == 0).then_some(Self { fd, saved })
+        }
+    }
+
+    impl Drop for RawTty {
+        fn drop(&mut self) {
+            // SAFETY: restores the attributes read in `enter` on the same fd.
+            unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved) };
+        }
+    }
+
+    fn tty_size(fd: i32) -> Option<(u16, u16)> {
+        // SAFETY: TIOCGWINSZ fills a winsize or fails.
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0).then_some((ws.ws_col, ws.ws_row))
+    }
+
+    fn out(data: &[u8]) -> bool {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(data).and_then(|_| stdout.flush()).is_ok()
+    }
+
+    enum Up {
+        Input(Vec<u8>),
+        Resize(u16, u16),
+    }
+
+    /// `pc-agent view <session id> <ticket>` in the kitty tab. Never reads the hub token. Always exits
+    /// 0 (a failure is shown in the tab for 3 s; `show` tells the phone why), so the tab closes.
+    pub fn view_main(args: &[String]) -> i32 {
+        let _code = view(args);
+        0
+    }
+
+    fn view(args: &[String]) -> i32 {
+        let [session, ticket] = args else { return 2 };
+        if !valid_session_id(session) || parse_ticket(ticket).is_none() {
+            return 2;
+        }
+        let Some(path) = std::env::var_os(SOCK_ENV).map(PathBuf::from).or_else(socket_path) else { return 3 };
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return 5 };
+        let (session, ticket) = (session.clone(), ticket.clone());
+        let _raw = RawTty::enter(0);
+        out(b"\x1b]2;home hub Claude\x07");
+        runtime.block_on(async move {
+            let fail = |message: String| async move {
+                out(format!("{message}\r\n").as_bytes());
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            };
+            let stream = match dial(&path).await {
+                Ok(stream) => stream,
+                Err(message) => {
+                    fail(message.to_owned()).await;
+                    return 6;
+                }
+            };
+            let (cols, rows) = tty_size(1).unwrap_or((120, 40));
+            let (mut reader, mut writer, early) = match client_handshake(stream, &session, &ticket, cols, rows).await {
+                Ok(parts) => parts,
+                Err(message) => {
+                    fail(format!("[home hub: {message}]")).await;
+                    return 7;
+                }
+            };
+            if !out(&early) {
+                return 8;
+            }
+            let (tx, mut up) = tokio::sync::mpsc::channel::<Up>(64);
+            let input_tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = std::io::Read::read(&mut std::io::stdin().lock(), &mut buf) {
+                    if n == 0 || input_tx.blocking_send(Up::Input(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
+            // A size poll instead of SIGWINCH (no tokio `signal` feature needed).
+            std::thread::spawn(move || {
+                let mut last = (cols, rows);
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(size) = tty_size(1).filter(|s| *s != last) {
+                        last = size;
+                        if tx.blocking_send(Up::Resize(size.0, size.1)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let mut buf = vec![0u8; 16384];
+            loop {
+                tokio::select! {
+                    read = reader.read(&mut buf) => match read {
+                        Ok(0) | Err(_) => return 0,
+                        Ok(n) => if !out(&buf[..n]) { return 8 },
+                    },
+                    Some(item) = up.recv() => {
+                        let frame = match item {
+                            Up::Input(data) => Frame::Input(data),
+                            Up::Resize(c, r) => Frame::Resize(c, r),
+                        };
+                        if writer.write_all(&encode(&frame)).await.is_err() {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    // -------------------------------------------------------------- opener: a tab in the user's kitty
+
+    /// the user's running kitty as the opener sees it; Linux runs the real one, tests a fake.
+    pub trait KittyDesk: Send + Sync {
+        /// The remote-control socket of the user's kitty, None when no kitty of his runs.
+        fn socket(&self) -> Option<PathBuf>;
+        /// `kitty @ --to unix:<socket> <args>`: stdout, or Err with why.
+        fn run(&self, socket: &Path, args: &[&str]) -> Result<String, String>;
+        /// Wait between polls for the new tab's viewer.
+        fn pause(&self);
+    }
+
+    /// The real kitty: `/tmp/kitty-main-<pid>` sockets that are ours and whose pid is a live kitty
+    /// process of ours; the newest when there are several.
+    pub struct SystemKitty;
+
+    impl KittyDesk for SystemKitty {
+        fn socket(&self) -> Option<PathBuf> {
+            let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir("/tmp").ok()?.flatten() {
+                let name = entry.file_name();
+                let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(KITTY_SOCKET_PREFIX)) else { continue };
+                if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let path = entry.path();
+                let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+                let kitty = std::fs::read_to_string(proc_dir.join("comm")).is_ok_and(|c| c.trim_end() == "kitty")
+                    && std::fs::metadata(&proc_dir).is_ok_and(|m| m.uid() == my_uid());
+                if kitty && our_socket(&path) {
+                    let when = std::fs::symlink_metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                    found.push((when, path));
+                }
+            }
+            found.into_iter().max().map(|(_, path)| path)
+        }
+
+        fn run(&self, socket: &Path, args: &[&str]) -> Result<String, String> {
+            let exe = ["/usr/bin/kitty", "/usr/local/bin/kitty"].into_iter().find(|p| Path::new(p).is_file()).unwrap_or("kitty");
+            let mut child = std::process::Command::new(exe)
+                .arg("@")
+                .arg("--to")
+                .arg(format!("unix:{}", socket.display()))
+                .args(args)
+                .env_remove("KITTY_LISTEN_ON")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("kitty: {e}"))?;
+            let deadline = Instant::now() + KITTY_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("kitty did not answer".into());
+                    }
+                }
+            }
+            let output = child.wait_with_output().map_err(|e| format!("kitty: {e}"))?;
+            if output.status.success() {
+                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            } else {
+                let why: String = String::from_utf8_lossy(&output.stderr).chars().filter(|c| !c.is_control()).take(120).collect();
+                Err(format!("kitty: {}", why.trim()))
+            }
+        }
+
+        fn pause(&self) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Our own binary for the tab to run: `current_exe()` on Linux reads `<path> (deleted)` once a
+    /// deploy swapped the file in place; the new binary at `<path>` is the one to run then (Show on
+    /// PC keeps working without a restart). Any other path is used as given.
+    fn live_exe(exe: &Path) -> PathBuf {
+        match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")).map(PathBuf::from) {
+            Some(p) if p.is_file() => p,
+            _ => exe.to_path_buf(),
+        }
+    }
+
+    struct Tab {
+        socket: PathBuf,
+        window: u64,
+        /// Ticket id of the viewer the tab runs.
+        viewer: String,
+    }
+
+    /// `show` for a phone chat on pc-arch: focus the chat's tab while its viewer is attached, else a
+    /// new tab in the user's kitty running `<exe> view <id> <ticket>` with [`SOCK_ENV`] set.
+    pub struct KittyOpener {
+        desk: Arc<dyn KittyDesk>,
+        view_sock: PathBuf,
+        exe: PathBuf,
+        tabs: Mutex<HashMap<String, Tab>>,
+    }
+
+    impl KittyOpener {
+        pub fn new(desk: Arc<dyn KittyDesk>, view_sock: PathBuf, exe: PathBuf) -> Self {
+            Self { desk, view_sock, exe, tabs: Mutex::default() }
+        }
+
+        fn tabs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tab>> {
+            self.tabs.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Ok only once the broker confirms a viewer (the new tab's, or the focused tab's); else Err with
+        /// the reason, [`PC_TERMINAL_NOT_OPEN`] when no kitty runs (nothing is run then).
+        pub fn open(&self, session: &str, ticket: &str, viewers: &dyn Viewers) -> Result<(), String> {
+            if !valid_session_id(session) || parse_ticket(ticket).is_none() {
+                return Err("bad session id or ticket".into());
+            }
+            let _one = SHOWING.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(socket) = self.desk.socket() else {
+                viewers.revoke();
+                return Err(PC_TERMINAL_NOT_OPEN.into());
+            };
+            let known = self.tabs().get(session).filter(|t| t.socket == socket).map(|t| (t.window, t.viewer.clone()));
+            if let Some((window, viewer)) = known
+                && viewers.live().contains(&viewer)
+            {
+                let target = format!("id:{window}");
+                if self.desk.run(&socket, &["focus-window", "--match", &target]).is_ok() && viewers.live().contains(&viewer) {
+                    viewers.revoke();
+                    return Ok(());
+                }
+            }
+            self.tabs().remove(session);
+            let title = tab_title(&remembered_title(session), session);
+            let exe_path = live_exe(&self.exe);
+            let (tab_title, env, exe) = (format!("--tab-title={title}"), format!("--env={SOCK_ENV}={}", self.view_sock.display()), exe_path.to_string_lossy());
+            let args = ["launch", "--type=tab", &tab_title, &env, &exe, "view", session, ticket];
+            // No control characters anywhere, and nothing ending in `;` (tmux would read it as a command
+            // separator, should this argv ever go through tmux).
+            if !exe_path.is_absolute() || args.iter().any(|a| a.ends_with(';') || a.chars().any(char::is_control)) {
+                viewers.revoke();
+                return Err("refused an unsafe PC tab command".into());
+            }
+            let window = match self.desk.run(&socket, &args).map(|out| out.trim().parse::<u64>()) {
+                Ok(Ok(window)) => window,
+                Ok(Err(_)) => {
+                    viewers.revoke();
+                    return Err("kitty sent an unreadable answer".into());
+                }
+                Err(e) => {
+                    viewers.revoke();
+                    return Err(e);
+                }
+            };
+            let mut outcome = None;
+            for _ in 0..ATTACH_POLLS {
+                outcome = viewers.outcome();
+                if outcome.is_some() {
+                    break;
+                }
+                self.desk.pause();
+            }
+            if outcome.is_none() {
+                viewers.revoke();
+                outcome = viewers.outcome();
+            }
+            match outcome {
+                Some(Ok(())) => {
+                    let viewer = parse_ticket(ticket).map(|(id, _)| id).unwrap_or_default();
+                    self.tabs().insert(session.to_owned(), Tab { socket, window, viewer });
+                    Ok(())
+                }
+                Some(Err(why)) => Err(why.into()),
+                None => Err("the PC tab opened but did not connect to the chat".into()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::cbox::pty::{PtyHost, Spawn};
+
+        const ID: &str = "0a1b2c3d-0000-4000-8000-0000000000a7";
+
+        fn cat_host() -> (Arc<PtyHost>, Lookup) {
+            let host = PtyHost::new();
+            let proc = host
+                .spawn("cb-0a1b2c3d-s7", ID, Spawn::new(vec!["sh".into(), "-c".into(), "echo SCREEN-S7; stty -echo; exec cat".into()], std::env::temp_dir()))
+                .unwrap();
+            let lookup: Lookup = Arc::new(move |sid| (sid == ID).then(|| proc.clone()));
+            (host, lookup)
+        }
+
+        /// Real unix socket + real PTY `cat`: a valid ticket attaches and relays; the same ticket a second
+        /// time is refused; a second listener on the same path is refused; the files are private.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unix_round_trip_and_single_use_ticket() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("run").join("view.sock");
+            let (host, lookup) = cat_host();
+            let tickets = Tickets::new(TICKET_TTL);
+            let available = Arc::new(AtomicBool::new(false));
+            let _server = spawn_server(&path, tickets.clone(), lookup, Arc::new(|_| {}), available.clone()).unwrap();
+            assert!(available.load(Ordering::SeqCst));
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+            let other = Arc::new(AtomicBool::new(false));
+            assert!(spawn_server(&path, Tickets::new(TICKET_TTL), Arc::new(|_| None), Arc::new(|_| {}), other.clone()).is_err(), "a live listener is never replaced");
+            assert!(!other.load(Ordering::SeqCst));
+
+            let ticket = tickets.issue(ID);
+            let (mut reader, mut writer, mut seen) = client_handshake(dial(&path).await.unwrap(), ID, &ticket, 100, 30).await.unwrap();
+            writer.write_all(&encode(&Frame::Input(b"k2unix\n".to_vec()))).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let found = tokio::time::timeout(Duration::from_secs(15), async {
+                while !String::from_utf8_lossy(&seen).contains("k2unix") {
+                    let n = reader.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "closed early");
+                    seen.extend_from_slice(&buf[..n]);
+                }
+            })
+            .await;
+            assert!(found.is_ok(), "{}", String::from_utf8_lossy(&seen));
+            assert_eq!(tickets.outcome(&ticket), Some(Ok(())));
+            assert!(client_handshake(dial(&path).await.unwrap(), ID, &ticket, 80, 24).await.is_err(), "one use only");
+            drop((reader, writer));
+            host.kill_all();
+        }
+
+        /// A client with the right ticket id but a wrong proof gets the server's proof line and then
+        /// nothing: no terminal byte, the ticket is not spent as attached.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_wrong_proof_gets_no_terminal_byte() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("view.sock");
+            let (host, lookup) = cat_host();
+            let tickets = Tickets::new(TICKET_TTL);
+            let _server = spawn_server(&path, tickets.clone(), lookup, Arc::new(|_| {}), Arc::new(AtomicBool::new(false))).unwrap();
+            let ticket = tickets.issue(ID);
+            let (id_part, _) = parse_ticket(&ticket).unwrap();
+            let mut client = dial(&path).await.unwrap();
+            client.write_all(&encode(&hello(ID, &id_part, &[3u8; 32], 80, 24))).await.unwrap();
+            let mut line = Vec::new();
+            let mut buf = [0u8; 512];
+            while !line.contains(&b'\n') {
+                let n = client.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                line.extend_from_slice(&buf[..n]);
+            }
+            assert!(line.ends_with(b"\n"), "only the proof line before the auth");
+            client.write_all(&encode(&Frame::Auth(json!({"proof": hex(&[0u8; 32])})))).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await;
+            assert!(rest.is_empty(), "terminal bytes after a wrong proof: {}", String::from_utf8_lossy(&rest));
+            assert_ne!(tickets.outcome(&ticket), Some(Ok(())));
+            host.kill_all();
+        }
+
+        #[derive(Default)]
+        struct FakeKitty {
+            socket: Option<PathBuf>,
+            runs: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl KittyDesk for FakeKitty {
+            fn socket(&self) -> Option<PathBuf> {
+                self.socket.clone()
+            }
+            fn run(&self, _socket: &Path, args: &[&str]) -> Result<String, String> {
+                self.runs.lock().unwrap().push(args.iter().map(|a| a.to_string()).collect());
+                Ok(if args[0] == "launch" { "7\n".into() } else { String::new() })
+            }
+            fn pause(&self) {}
+        }
+
+        struct FakeViewers<'a> {
+            tickets: &'a Arc<Tickets>,
+            session: &'a str,
+            ticket: &'a str,
+            attach: bool,
+        }
+
+        impl Viewers for FakeViewers<'_> {
+            fn live(&self) -> Vec<String> {
+                self.tickets.attached(self.session)
+            }
+            fn outcome(&self) -> Option<Result<(), &'static str>> {
+                if self.attach {
+                    // The new tab's viewer: attach it through the broker's own commit.
+                    let id = parse_ticket(self.ticket).unwrap().0;
+                    std::mem::forget(self.tickets.commit(&id, self.session));
+                }
+                self.tickets.outcome(self.ticket)
+            }
+            fn revoke(&self) {
+                self.tickets.revoke(self.ticket);
+            }
+        }
+
+        fn opener(kitty: &Arc<FakeKitty>) -> KittyOpener {
+            KittyOpener::new(kitty.clone(), PathBuf::from("/run/user/1000/home-hub/view.sock"), PathBuf::from("/opt/pc-agent"))
+        }
+
+        #[test]
+        fn no_kitty_is_the_409_message_and_nothing_runs() {
+            let kitty = Arc::new(FakeKitty::default());
+            let tickets = Tickets::new(TICKET_TTL);
+            let ticket = tickets.issue(ID);
+            let viewers = FakeViewers { tickets: &tickets, session: ID, ticket: &ticket, attach: true };
+            assert_eq!(opener(&kitty).open(ID, &ticket, &viewers), Err(PC_TERMINAL_NOT_OPEN.to_owned()));
+            assert!(kitty.runs.lock().unwrap().is_empty(), "no launch without a kitty");
+            assert!(tickets.commit(&parse_ticket(&ticket).unwrap().0, ID).is_none(), "the ticket is revoked");
+        }
+
+        #[test]
+        fn a_second_show_focuses_the_attached_tab_and_launches_nothing() {
+            let kitty = Arc::new(FakeKitty { socket: Some(PathBuf::from("/tmp/kitty-main-1")), ..Default::default() });
+            let tickets = Tickets::new(TICKET_TTL);
+            let opener = opener(&kitty);
+            let first = tickets.issue(ID);
+            opener.open(ID, &first, &FakeViewers { tickets: &tickets, session: ID, ticket: &first, attach: true }).unwrap();
+            {
+                let runs = kitty.runs.lock().unwrap();
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0][..2], ["launch", "--type=tab"]);
+                assert_eq!(runs[0][3], "--env=HOME_HUB_VIEW_SOCK=/run/user/1000/home-hub/view.sock");
+                assert_eq!(runs[0][4..], ["/opt/pc-agent", "view", ID, first.as_str()]);
+            }
+            let second = tickets.issue(ID);
+            opener.open(ID, &second, &FakeViewers { tickets: &tickets, session: ID, ticket: &second, attach: false }).unwrap();
+            let runs = kitty.runs.lock().unwrap();
+            assert_eq!(runs.len(), 2, "{runs:?}");
+            assert_eq!(runs[1], ["focus-window", "--match", "id:7"]);
+            assert!(tickets.commit(&parse_ticket(&second).unwrap().0, ID).is_none(), "the unused ticket is revoked");
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{spawn_server, view_main};
+
 #[cfg(not(windows))]
 pub fn open_window(
     _requests: &std::path::Path,
@@ -1577,7 +2200,8 @@ mod tests {
 
     #[test]
     fn show_on_pc_has_no_way_to_start_wezterm() {
-        let code = include_str!("viewer.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let source = include_str!("viewer.rs").replace("\r\n", "\n"); // an autocrlf checkout embeds CRLF
+        let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         assert!(code.contains("fn request_tab(") && code.contains("struct Desk;"), "the code part");
         for banned in ["wscript", "gui.vbs", "wezterm-launch", "fn start(", "Command::new(\"wezterm", "WEZTERM_UNIX_SOCKET"] {
             assert!(!code.contains(banned), "viewer.rs can start WezTerm: {banned}");

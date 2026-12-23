@@ -19,6 +19,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.disabled
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -47,10 +48,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import com.ikohub.ui.pressShape
+import com.ikohub.ui.rememberPress
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -64,11 +69,22 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.draw.clip
+import com.ikohub.ui.kit.HubMotion
 
 // The Claude box composer row (1.6.4 K8: moved out of ClaudeBoxScreen.kt, then ported from reference app 0.10.1 CBoxComposer).
 
 /** The composer row's round controls (reference app `CBoxComposer.control`). */
-private val CONTROL = 42.dp
+private val CONTROL = 40.dp
 
 /**
  * Claude Code's prompt box, laid out like reference app 0.10.1's `CBoxComposer` (colours + font are the user's): one line of
@@ -80,6 +96,7 @@ private val CONTROL = 42.dp
  * the user's own behaviour kept from 1.6.3: the keyboard's Send key (or a hardware Enter) sends; a new line is a long-press
  * on send (or Shift+Enter on a hardware keyboard); while voice typing, its "new line" is a new line (see
  * [EnterReader]). Picked files go out with the message as its `attachment_ids` (the PC adds the `[attached: …]` lines).
+ * [onPaste] gets copied files pasted into the field, and those the keyboard sends (CBoxPaste.kt); null = text only.
  *
  * A sent "/" command whose menu comes up on the PC (/model …) opens that menu as a sheet ([CBoxSlashMenuSheet]), only
  * for known menu commands; a menu without options is the raw screen's job. [model] feeds the popup and the sheet
@@ -91,7 +108,8 @@ private val CONTROL = 42.dp
 internal fun Composer(s: CBoxSession, ui: ClaudeBoxUi, files: List<CBoxDraftFile>, onDraft: (String) -> Unit,
                      onStop: () -> Unit, onResume: () -> Unit, onAttach: () -> Unit, onRemoveFile: (String) -> Unit,
                      model: ClaudeBoxModel? = null, onRawScreen: (() -> Unit)? = {}, onAttachMedia: (() -> Unit)? = null,
-                     onRetryFile: ((String) -> Unit)? = null,
+                     onRetryFile: ((String) -> Unit)? = null, canStop: Boolean = false, stopping: Boolean = false,
+                     state: @Composable () -> Unit = {}, onPaste: ((List<CBoxIncoming>) -> Unit)? = null,
                      onSend: (String, List<CBoxFile>) -> Boolean) {
     val slash = model?.slash
     val slashState by (slash?.state ?: remember { MutableStateFlow(CBoxSlashState()) }).collectAsState()
@@ -113,14 +131,8 @@ internal fun Composer(s: CBoxSession, ui: ClaudeBoxUi, files: List<CBoxDraftFile
             notes = ui.promptNotes, error = ui.error, onDismissError = model::dismissError)
     }
 
-    val fade = Brush.verticalGradient(0f to TermColors.bg.copy(alpha = 0f), 0.35f to TermColors.bg.copy(alpha = 0.92f), 1f to TermColors.bg)
     if (s.isReadOnly) {
-        Box(Modifier.fillMaxWidth().background(fade).padding(horizontal = 16.dp, vertical = 10.dp)) {
-            Box(Modifier.fillMaxWidth().heightIn(min = CONTROL).background(TermColors.raised, RoundedCornerShape(50)),
-                contentAlignment = Alignment.Center) {
-                Text("Continues in Discord. Read-only here.", style = Term.body, color = TermColors.dim)
-            }
-        }
+        CBoxDock { CBoxPcReadOnlyBar("Continues in Discord. Read-only here.") }
         return
     }
 
@@ -133,6 +145,8 @@ internal fun Composer(s: CBoxSession, ui: ClaudeBoxUi, files: List<CBoxDraftFile
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     var typing by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboard = remember(context) { CBoxClipboard(context) }
     val block = ui.sendBlock(s)
     val reason = composerReason(s, block)
     val uploading = files.any { it.uploading }
@@ -146,7 +160,9 @@ internal fun Composer(s: CBoxSession, ui: ClaudeBoxUi, files: List<CBoxDraftFile
         value = v
         if (changed) onDraft(v.text)
     }
-    // the reference app's in-field mic: the system speech recognizer (no RECORD_AUDIO here); what it heard is added to the draft.
+    // reference app's in-field mic: the system speech recognizer (no RECORD_AUDIO here); what it heard is added to the draft.
+    // the one-time on-device voice model download (LocalWhisper), shown in the empty field's placeholder
+    val voiceModel = com.ikohub.voice.LocalWhisper.download.collectAsState().value
     val dictation = rememberCBoxDictation(s.id) { heard ->
         val t = dictationAppend(value.text, heard)
         apply(TextFieldValue(t, TextRange(t.length)))
@@ -191,35 +207,52 @@ internal fun Composer(s: CBoxSession, ui: ClaudeBoxUi, files: List<CBoxDraftFile
             is CBoxSlash.Action.Send -> { apply(TextFieldValue(a.text, TextRange(a.text.length))); send() }
         }
     }
-    Column(Modifier.fillMaxWidth().background(fade).padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        reason?.let {
-            Text(it, style = Term.small, color = if (s.state == CBoxState.Waiting) Term.waiting else TermColors.dim, maxLines = 2,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 16.dp))
+    if (query != null && slash != null && cboxShowSlashPopup(s, slashState.commands(s.id))) Box(Modifier.padding(horizontal = 12.dp).padding(top = 8.dp)) {
+        CBoxSlashPopup(slashState.commands(s.id), query, loading = s.id in slashState.loading, failed = s.id in slashState.failed,
+            onPick = ::pick, onRetry = { slash.load(s.id, force = true) })
+    }
+    // Right after a send the key under the user's thumb may turn into Stop: a second tap of the same press must not stop Claude.
+    var justSent by remember(s.id) { mutableStateOf(false) }
+    LaunchedEffect(justSent) { if (justSent) { kotlinx.coroutines.delay(800); justSent = false } }
+    // One bottom unit: what Claude is doing, why Send is off, the picked files, then attach · message · Stop / Send.
+    CBoxDock {
+        state()
+        // The state line above already says "Starting Claude…" (R1 1.2), and a failed end has its own line with
+        // Try again above the chat (R1 1.5): no second line for either (the send gate still holds).
+        // R3 2.4: a send key dimmed by the attachments says why ("1 file failed — Retry or remove it").
+        val filesWhy = composerFilesReason(files).takeIf { reason == null && (value.text.isNotBlank() || files.isNotEmpty()) }
+        // While a card waits, its height matters more: the empty field itself says to answer it first.
+        val inField = s.state == CBoxState.Waiting && value.text.isEmpty() && files.isEmpty() && !dictation.listening && !dictation.transcribing
+        (reason?.takeUnless { s.state == CBoxState.Starting || s.canRetryClose || inField } ?: filesWhy)?.let {
+            Text(it, style = Term.small, color = if (s.state == CBoxState.Waiting || it == filesWhy && files.any { f -> f.error != null })
+                Term.waiting else TermColors.dim, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 20.dp, end = 16.dp, top = 12.dp))
         }
-        if (query != null && slash != null && cboxShowSlashPopup(s, slashState.commands(s.id))) {
-            CBoxSlashPopup(slashState.commands(s.id), query, loading = s.id in slashState.loading, failed = s.id in slashState.failed,
-                onPick = ::pick, onRetry = { slash.load(s.id, force = true) })
-        }
-        if (files.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // R3 2.4: chips wrap onto more rows (a failed one with its error and Retry was off screen in a sideways row).
+        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+        if (files.isNotEmpty()) androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             files.forEach { f -> FileChip(f, onRetry = onRetryFile?.let { r -> { r(f.key) } }) { onRemoveFile(f.key) } }
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            AttachKey(onAttach, onAttachMedia)
-            Row(Modifier.weight(1f).heightIn(min = CONTROL)
-                .background(TermColors.raised, RoundedCornerShape(CONTROL / 2))
-                .border(if (dictation.listening) 1.dp else 0.5.dp,
-                    if (dictation.listening) TermColors.accent.copy(alpha = 0.6f) else TermColors.rule.copy(alpha = 0.7f),
-                    RoundedCornerShape(CONTROL / 2))
-                .padding(start = 16.dp, end = if (dictation.available) 4.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                BasicTextField(value, ::update,
-                    Modifier.weight(1f).padding(vertical = 10.dp).focusRequester(focus).onFocusChanged { typing = it.isFocused }.onPreviewKeyEvent { e ->
+        val hasDraft = value.text.isNotBlank() || files.isNotEmpty()
+        Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.Bottom) {
+            AttachKey(onAttach, onAttachMedia, clipboard, onPaste)
+            Row(Modifier.weight(1f).heightIn(min = 44.dp).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                val field = Modifier.weight(1f).let { m ->
+                    if (onPaste == null) m else m.pasteFilesMenu(clipboard, context.getString(android.R.string.paste), onPaste)
+                }
+                KeyboardFiles(onPaste) { BasicTextField(value, ::update,
+                    field.padding(vertical = 10.dp).focusRequester(focus).onFocusChanged { typing = it.isFocused }.onPreviewKeyEvent { e ->
                         // Hardware keyboard: Enter sends, Shift+Enter is a new line (handled here: the field's own newline
                         // would look like a keyboard's Enter to update()).
                         if (e.key == Key.Enter || e.key == Key.NumPadEnter) {
                             if (e.type == KeyEventType.KeyDown) { if (e.isShiftPressed) newline() else send() }
                             true
+                        } else if (onPaste != null && e.type == KeyEventType.KeyDown && (e.key == Key.V && e.isCtrlPressed ||
+                                e.key == Key.Insert && e.isShiftPressed || e.key == Key.Paste)) {
+                            // Ctrl+V, Shift+Insert, or Paste on a keyboard's editing panel, with files copied. Words are
+                            // the field's own paste, also those copied along with a file.
+                            clipboard.files().takeIf { it.isNotEmpty() }?.let(onPaste) != null && !clipboard.hasText()
                         } else false
                     },
                     maxLines = 8,
@@ -228,23 +261,65 @@ internal fun Composer(s: CBoxSession, ui: ClaudeBoxUi, files: List<CBoxDraftFile
                     keyboardActions = KeyboardActions(onSend = { send() }),
                     decorationBox = { inner ->
                         Box {
-                            if (value.text.isEmpty()) Text(if (dictation.listening) "Listening…" else "Message", style = Term.body,
-                                color = TermColors.faint, maxLines = 1)
+                            if (value.text.isEmpty()) Text(when {
+                                inField && reason != null -> reason
+                                dictation.listening -> "Listening…"
+                                dictation.transcribing -> "Transcribing…"
+                                voiceModel != null && voiceModel.error == null -> "Message · voice model ${voiceModel.percent}%"
+                                else -> "Message"
+                            }, style = Term.body,
+                                color = if (inField && reason != null) TermColors.dim else TermColors.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             inner()
                         }
-                    })
+                    }) }
                 if (dictation.available) MicKey(dictation.listening, dictation::toggle)
             }
-            SendKey(canSend, busy = sending || uploading, label = if (uploading) "Waiting for uploads" else "Send",
-                onNewline = ::newline,
-                onEmpty = if (typing && value.text.isBlank() && files.isEmpty()) ({ keyboard?.hide(); focusManager.clearFocus() }) else null,
-                onSend = ::send)
+            // While Claude works the key at the edge is Stop. Send joins it as soon as there is something to send, and stays
+            // while the user types (on an empty draft it puts the keyboard away, so it must not turn into Stop under his thumb).
+            SwapKey(canStop) { StopKey(enabled = !stopping && !justSent, onStop) }
+            SwapKey(!canStop || hasDraft || typing || sending) {
+                SendKey(canSend, busy = sending || uploading,
+                    label = composerFilesReason(files)?.let { "Send, off: $it" } ?: if (uploading) "Waiting for uploads" else "Send",
+                    onNewline = ::newline,
+                    onEmpty = if (typing && value.text.isBlank() && files.isEmpty()) ({ keyboard?.hide(); focusManager.clearFocus() }) else null,
+                    onSend = { justSent = true; send() })
+            }
+        }
+    }
+}
+
+/** The bottom of a chat: one soft surface that holds Claude's state line and the message row, and glides as they change. */
+@Composable
+internal fun CBoxDock(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 8.dp).clip(DOCK_SHAPE).background(TermColors.raised)
+        .animateContentSize(HubMotion.move()), content = content)
+}
+
+private val DOCK_SHAPE = RoundedCornerShape(28.dp)
+
+/** Stop and Send trade places: one grows in as the other shrinks away, so the row never jumps. */
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.SwapKey(visible: Boolean, key: @Composable () -> Unit) {
+    AnimatedVisibility(visible, enter = expandHorizontally(HubMotion.move()) + scaleIn(HubMotion.snap(), 0.6f) + fadeIn(HubMotion.fade()),
+        exit = shrinkHorizontally(HubMotion.move()) + scaleOut(HubMotion.snap(), 0.6f) + fadeOut(HubMotion.fadeOut()), label = "key") { key() }
+}
+
+/** Stop: a light circle with the stop square, 44 dp to touch like Send beside it. */
+@Composable
+private fun StopKey(enabled: Boolean, onClick: () -> Unit) {
+    val press = rememberPress()
+    Box(Modifier.size(48.dp, 44.dp).semantics { contentDescription = "Stop"; if (!enabled) disabled() }
+        .clickable(interactionSource = press, indication = null, enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(CONTROL).pressShape(press, CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(13.dp).background(if (enabled) TermColors.text else TermColors.faint, RoundedCornerShape(3.dp)))
         }
     }
 }
 
 /** 1.9.2: a PC chat whose tab on the PC couldn't be matched (`attach: read_only`): nothing can be typed into it. */
-internal const val PC_TAB_NOT_MATCHED = "Read-only: this chat can't be matched to its tab on the PC"
+internal const val PC_TAB_NOT_MATCHED = "This PC chat can't be controlled from the phone"
 
 /**
  * Why the user can't write to PC chat [s] at all (the composer is replaced by this one line, its cards are read-only); null
@@ -285,14 +360,28 @@ internal fun dictationAppend(draft: String, heard: String): String {
     return if (draft.isEmpty() || draft.last().isWhitespace()) draft + h else "$draft $h"
 }
 
-/** The composer's mic: [available] = a speech recognizer activity resolves; [listening] while it is up. */
+/**
+ * The composer's mic: [available] = a speech recognizer activity resolves or on-device whisper can run; [listening]
+ * while it is up. 12-07: on-device whisper ([com.ikohub.voice.LocalWhisper], the S24's NPU) once its model is
+ * downloaded: tap to record, tap again to stop, then [transcribing] until the text lands. Before that, or when it
+ * fails, Google's recognizer as before.
+ */
 @androidx.compose.runtime.Stable
 internal class CBoxDictation(val available: Boolean) {
     var listening by mutableStateOf(false)
-    /** Opens the recognizer (set by [rememberCBoxDictation] on every composition). */
+    var transcribing by mutableStateOf(false)
+    /** Opens the recognizer or starts recording (set by [rememberCBoxDictation] on every composition). */
     internal var start: () -> Unit = {}
-    /** "Dictate" opens the recognizer; "Stop dictation" (while it is up) just stops waiting on it. */
-    fun toggle() { if (listening) listening = false else start() }
+    /** Ends an on-device recording and transcribes it; unset for the system recognizer. */
+    internal var finish: (() -> Unit)? = null
+    /** "Dictate" opens the recognizer; "Stop dictation" ends a recording, or (system recognizer) stops waiting on it. */
+    fun toggle() {
+        when {
+            transcribing -> Unit
+            listening -> finish?.invoke() ?: run { listening = false }
+            else -> start()
+        }
+    }
 
     companion object {
         fun intent(): android.content.Intent = android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -309,15 +398,24 @@ internal class CBoxDictation(val available: Boolean) {
 @Composable
 private fun rememberCBoxDictation(key: String, onHeard: (String) -> Unit): CBoxDictation {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val available = remember(context) { CBoxDictation.available(context) }
-    val dictation = remember(key, available) { CBoxDictation(available) }
+    val system = remember(context) { CBoxDictation.available(context) }
+    val local = remember(context) { com.ikohub.voice.LocalWhisper.supported() }
+    val dictation = remember(key, system, local) { CBoxDictation(system || local) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val recorder = remember(key) { com.ikohub.voice.MicRecorder() }
+    val currentOnHeard = androidx.compose.runtime.rememberUpdatedState(onHeard)
+    androidx.compose.runtime.DisposableEffect(recorder) {
+        onDispose { recorder.cancel(); dictation.listening = false }
+    }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { r ->
         dictation.listening = false
         val heard = r.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         if (r.resultCode == android.app.Activity.RESULT_OK && !heard.isNullOrBlank()) onHeard(heard)
     }
-    dictation.start = {
+    fun systemRecognizer() {
+        dictation.finish = null
+        if (!system) return
         try {
             dictation.listening = true
             launcher.launch(CBoxDictation.intent())
@@ -325,16 +423,67 @@ private fun rememberCBoxDictation(key: String, onHeard: (String) -> Unit): CBoxD
             dictation.listening = false
         }
     }
+    fun record() {
+        if (!recorder.start()) { systemRecognizer(); return }
+        dictation.listening = true
+        dictation.finish = {
+            val pcm = recorder.stop()
+            dictation.listening = false
+            dictation.transcribing = true
+            scope.launch {
+                val heard = try { com.ikohub.voice.LocalWhisper.transcribe(context, pcm) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+                dictation.transcribing = false
+                when {
+                    heard == null -> {
+                        android.widget.Toast.makeText(context, "On-device dictation failed: using Google's", android.widget.Toast.LENGTH_SHORT).show()
+                        systemRecognizer()
+                    }
+                    heard.isNotBlank() -> currentOnHeard.value(heard)
+                }
+            }
+        }
+        // the model loads while the user talks (about 2 s), as pc's dictate starts its server on key-down
+        scope.launch { runCatching { com.ikohub.voice.LocalWhisper.preload(context) } }
+    }
+    val askMic = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) record() else systemRecognizer()
+    }
+    dictation.start = start@{
+        if (!com.ikohub.voice.LocalWhisper.usable(context)) {
+            if (local && com.ikohub.voice.LocalWhisper.download.value == null) {
+                com.ikohub.voice.LocalWhisper.ensureDownloaded(context)
+                android.widget.Toast.makeText(context, "Downloading the on-device voice model (870 MB); Google's recognizer until then",
+                    android.widget.Toast.LENGTH_LONG).show()
+            } else if (local) {
+                com.ikohub.voice.LocalWhisper.ensureDownloaded(context)   // retries after a failed attempt
+            }
+            systemRecognizer()
+            return@start
+        }
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) record() else askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+    }
     return dictation
 }
 
-/** reference app `mic` / `stop.fill` in the field's right end: 36 × 44, muted, accent while listening. */
+/**
+ * reference app `mic` / `stop.fill` in the field's right end, muted, accent while listening. 12-03: 48 wide (was 36); 44 tall so
+ * the field doesn't grow, and Compose's minimum touch size takes the hit area to 48 above and below.
+ */
 @Composable
 private fun MicKey(listening: Boolean, onClick: () -> Unit) {
     val tint = if (listening) TermColors.accent else TermColors.dim
-    Box(Modifier.size(width = 36.dp, height = 44.dp)
+    // 12-08 (the user): the press showed as the whole 48x44 touch box, a square spilling past the field's rounded border;
+    // now it is a 36 dp circle inside the field, the touch box unchanged (ui/Press.kt).
+    val press = rememberPress()
+    Box(Modifier.size(width = 48.dp, height = 44.dp)
         .semantics { contentDescription = if (listening) "Stop dictation" else "Dictate" }
-        .clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        .clickable(interactionSource = press, indication = null, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(36.dp).pressShape(press, CircleShape))
         androidx.compose.foundation.Canvas(Modifier.size(18.dp)) {
             val w = size.width
             if (listening) {
@@ -356,18 +505,34 @@ private fun MicKey(listening: Boolean, onClick: () -> Unit) {
     }
 }
 
-/** Paperclip in a 42 dp circle. With [onMedia] it opens the reference app's menu (Photos & videos / Files); else it picks files. */
+/**
+ * Paperclip in a 42 dp circle. With [onMedia] it opens reference app's menu (Photos & videos / Files, and Paste while a file is
+ * copied); else it picks files.
+ */
 @Composable
-private fun AttachKey(onFiles: () -> Unit, onMedia: (() -> Unit)?) {
+private fun AttachKey(onFiles: () -> Unit, onMedia: (() -> Unit)?, clipboard: CBoxClipboard, onPaste: ((List<CBoxIncoming>) -> Unit)?) {
     var open by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
     Box {
-        CBoxRoundKey(CBoxIcon.Attach, "Attach", tint = TermColors.text.copy(alpha = 0.85f), fill = TermColors.raised,
+        CBoxRoundKey(CBoxIcon.Attach, "Attach", tint = TermColors.dim, fill = Color.Transparent,
             diameter = CONTROL) { if (onMedia != null) open = true else onFiles() }
-        if (onMedia != null) DropdownMenu(open, onDismissRequest = { open = false }, containerColor = TermColors.raised) {
+        if (onMedia != null) DropdownMenu(open, onDismissRequest = { open = false }, shape = CBoxShape.card, containerColor = TermColors.raisedHigh) {
+            // R3 2.4: each choice with its icon.
             DropdownMenuItem(text = { Text("Photos & videos", style = Term.body, color = TermColors.text) },
-                onClick = { open = false; onMedia() })
+                leadingIcon = { CBoxGlyph(CBoxIcon.Photo, TermColors.dim, CBoxIconSize.key) },
+                onClick = { open = false; onMedia() }, modifier = Modifier.heightIn(min = 48.dp))
             DropdownMenuItem(text = { Text("Files", style = Term.body, color = TermColors.text) },
-                onClick = { open = false; onFiles() })
+                leadingIcon = { CBoxGlyph(CBoxIcon.File, TermColors.dim, CBoxIconSize.key) },
+                onClick = { open = false; onFiles() }, modifier = Modifier.heightIn(min = 48.dp))
+            // Looked at when the menu opens; the clip itself is read only on the tap (Android then says it was pasted).
+            if (onPaste != null && remember(open) { clipboard.mayHaveFiles() }) DropdownMenuItem(
+                text = { Text("Paste", style = Term.body, color = TermColors.text) },
+                leadingIcon = { CBoxGlyph(CBoxIcon.Paste, TermColors.dim, CBoxIconSize.key) },
+                onClick = {
+                    open = false
+                    clipboard.files().takeIf { it.isNotEmpty() }?.let(onPaste)
+                        ?: android.widget.Toast.makeText(context, "No file to paste", android.widget.Toast.LENGTH_SHORT).show()
+                }, modifier = Modifier.heightIn(min = 48.dp))
         }
     }
 }
@@ -377,13 +542,15 @@ private fun AttachKey(onFiles: () -> Unit, onMedia: (() -> Unit)?) {
 @Composable
 private fun SendKey(enabled: Boolean, busy: Boolean, label: String, onNewline: () -> Unit, onEmpty: (() -> Unit)? = null,
                     onSend: () -> Unit) {
+    // 12-03: the press shows on the send circle, not on the square touch box around it.
+    val press = rememberPress()
     Box(Modifier.sizeIn(minWidth = 44.dp, minHeight = 44.dp)
         .semantics { contentDescription = label; if (!enabled) disabled() }
-        .combinedClickable(role = Role.Button, onLongClickLabel = "New line", onLongClick = onNewline,
+        .combinedClickable(interactionSource = press, indication = null, role = Role.Button, onLongClickLabel = "New line", onLongClick = onNewline,
             // 1.8.1: the arrow on an empty, focused draft puts the keyboard away (the real send gates stay as they were).
             onClick = { if (enabled) onSend() else onEmpty?.invoke() }),
         contentAlignment = Alignment.Center) {
-        Box(Modifier.size(CONTROL).background(if (enabled) TermColors.accent else TermColors.raisedHigh, CircleShape),
+        Box(Modifier.size(CONTROL).pressShape(press, CircleShape).background(if (enabled) TermColors.accent else TermColors.raisedHigh, CircleShape),
             contentAlignment = Alignment.Center) {
             if (busy) CircularProgressIndicator(Modifier.size(16.dp), color = if (enabled) TermColors.bg else TermColors.dim, strokeWidth = 2.dp)
             else CBoxGlyph(CBoxIcon.Send, if (enabled) TermColors.bg else TermColors.faint, CBoxIconSize.composer)
@@ -398,6 +565,19 @@ private fun SendKey(enabled: Boolean, busy: Boolean, label: String, onNewline: (
 /** 1.9.2: while starting, "Claude is starting…" is a hint only: a message typed then waits for Claude. */
 internal fun composerGate(s: CBoxSession, reason: String?, block: String?) = if (s.state == CBoxState.Starting) block else reason ?: block
 
+/** Why the attachments hold Send back, or null: "1 file failed — Retry or remove it", "Waiting for 2 uploads…". */
+internal fun composerFilesReason(files: List<CBoxDraftFile>): String? {
+    val failed = files.count { it.error != null }
+    val uploading = files.count { it.uploading && it.error == null }
+    return when {
+        failed == 1 -> "1 file failed — Retry or remove it"
+        failed > 1 -> "$failed files failed — Retry or remove them"
+        uploading == 1 -> "Waiting for 1 upload…"
+        uploading > 1 -> "Waiting for $uploading uploads…"
+        else -> null
+    }
+}
+
 internal fun composerCanSend(text: String, files: List<CBoxDraftFile>, block: String?) =
     block == null && files.none { it.uploading || it.error != null } && (text.isNotBlank() || files.any { it.ready })
 
@@ -408,21 +588,23 @@ internal fun composerCanSend(text: String, files: List<CBoxDraftFile>, block: St
 @Composable
 private fun FileChip(f: CBoxDraftFile, onRetry: (() -> Unit)?, onRemove: () -> Unit) {
     val failedRetry = f.error != null && onRetry != null
-    Row(Modifier.height(44.dp).background(TermColors.raisedHigh, RoundedCornerShape(10.dp))
-        .then(if (failedRetry) Modifier.clickable(onClickLabel = "Retry the upload") { onRetry() } else Modifier)
+    // R3 2.4: a failed chip grows to show its whole error (3 lines) and has its own Retry key.
+    Row(Modifier.heightIn(min = 44.dp).background(TermColors.raisedHigh, RoundedCornerShape(10.dp))
         .padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         if (f.error != null) Text("⚠", style = Term.small, color = Term.waiting)
         else CBoxGlyph(CBoxIcon.File, TermColors.dim, CBoxIconSize.inline)
         Spacer(Modifier.width(8.dp))
-        Column(Modifier.widthIn(max = 150.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.widthIn(max = if (f.error != null) 200.dp else 150.dp).padding(vertical = if (f.error != null) 6.dp else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(f.name, style = Term.small, color = TermColors.text, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
             when {
-                f.error != null -> Text(if (failedRetry) "${f.error} · tap to retry" else f.error, style = Term.tiny,
-                    color = Term.waiting, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                f.error != null -> Text(f.error, style = Term.tiny, color = Term.waiting, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 f.uploading -> LinearProgressIndicator(Modifier.width(80.dp).height(2.dp), color = TermColors.accent,
                     trackColor = TermColors.rule)
             }
         }
+        if (failedRetry) TextKey("Retry", bold = true, description = "Retry the upload of ${f.name}",
+            modifier = Modifier.padding(start = 6.dp)) { onRetry?.invoke() }
         Box(Modifier.heightIn(min = 44.dp).widthIn(min = 30.dp).semantics { contentDescription = "Remove ${f.name}" }
             .clickable(role = Role.Button, onClick = onRemove), contentAlignment = Alignment.Center) {
             CBoxGlyph(CBoxIcon.Close, TermColors.dim, 11.dp)
@@ -497,7 +679,7 @@ internal fun PromptField(value: String, onChange: (String) -> Unit, hint: String
 internal fun PrimaryKey(label: String, enabled: Boolean = true, color: Color = Color.Unspecified, onClick: () -> Unit) {
     val fill = if (color != Color.Unspecified) color else TermColors.accent
     Box(Modifier.fillMaxWidth().heightIn(min = 52.dp)
-        .background(if (enabled) fill else TermColors.raisedHigh, RoundedCornerShape(12.dp))
+        .clip(RoundedCornerShape(12.dp)).background(if (enabled) fill else TermColors.raisedHigh)
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
         Text(label, style = Term.strong, color = if (enabled) TermColors.bg else TermColors.faint)
     }

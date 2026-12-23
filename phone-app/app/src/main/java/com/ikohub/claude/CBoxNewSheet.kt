@@ -2,7 +2,6 @@ package com.ikohub.claude
 
 import android.content.Context
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,15 +15,21 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.semantics.contentDescription
+import com.ikohub.ui.kit.Glyphs
+import com.ikohub.ui.kit.HubButton
+import com.ikohub.ui.kit.HubChip
+import com.ikohub.ui.kit.HubMotion
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -53,7 +57,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 // ---- New-tab sheet: reference app v0.10.1 CBoxNewSheet (consoles removed as in 0.10.2), in the user's colours and font ----
 
@@ -62,6 +65,27 @@ import androidx.compose.ui.unit.sp
  * settings exactly like a plain `claude` (feedback 2026-11-22); the explicit picks stay available.
  */
 internal val NEW_SHEET_MODELS = listOf("" to "Default", "opus" to "Opus", "sonnet" to "Sonnet", "haiku" to "Haiku")
+
+/** The Opus versions known when this was built; newer ones are learned from the chats ([opusVersions]). */
+internal val KNOWN_OPUS = listOf("5.6", "5.5")
+
+/** Every Opus version known, newest first: [KNOWN_OPUS], [saved] ones and those the chats' status lines name. */
+internal fun opusVersions(saved: String, models: Collection<String?>): List<String> =
+    (KNOWN_OPUS + saved.split(',') + models.mapNotNull { m -> m?.let { Regex("""(?i)^opus (\d+\.\d+)""").find(it)?.groupValues?.get(1) } })
+        .filter { Regex("""\d+\.\d+""").matches(it) }.distinct()
+        .sortedWith(compareByDescending<String> { it.substringBefore('.').toInt() }.thenByDescending { it.substringAfter('.').toInt() })
+
+/**
+ * The New chat sheet's models (12-22, the user: pick the Opus version, the newest by default): [NEW_SHEET_MODELS] with the
+ * newest version beside "Opus" (the alias always starts the newest), then the two before it by their full name.
+ */
+internal fun newSheetModels(opus: List<String>): List<Pair<String, String>> = NEW_SHEET_MODELS.flatMap { (value, label) ->
+    if (value != "opus") listOf(value to label)
+    else listOf("opus" to "Opus ${opus.first()}") + opus.drop(1).take(2).map { "claude-opus-" + it.replace('.', '-') to "Opus $it" }
+}
+
+/** A pick the sheet remembers for the next chat: an older version is for one chat only, the next starts on the newest. */
+internal fun rememberedModel(model: String): String = if (NEW_SHEET_MODELS.any { it.first == model }) model else NEW_SHEET_DEFAULT_MODEL
 
 /** Effort segments (wire value → label), reference app labels. "" = Default: no `--effort` flag. */
 internal val NEW_SHEET_EFFORTS = listOf("" to "Default", "low" to "Low", "medium" to "Med", "high" to "High", "max" to "Max")
@@ -106,6 +130,18 @@ private class NewSheetPrefs(context: Context) {
     init { migrateNewSheetDefaults({ prefs.getString(it, null) }, ::put) }
 }
 
+/**
+ * 1.11.0: what the New chat sheet would start with right now (the picked machine's saved folder, moved onto an
+ * allowed one; saved model; saved effort as sent), for a chat started without the sheet (a lock-screen press).
+ */
+internal fun newChatDefaults(context: Context, machines: CBoxRouter?, store: CBoxStore): Triple<String, String, String> {
+    val prefs = NewSheetPrefs(context)
+    val runOn = machines?.picked?.value ?: CBoxMachine.Pc
+    val stored = prefs.get(if (runOn == CBoxMachine.Pc) "cwd" else "cwd.${runOn.id}", NEW_SHEET_DEFAULT_CWD)
+    val cwd = fixFolder(stored, cboxSheetCwds(machines, runOn, store)) ?: stored
+    return Triple(cwd, prefs.get("model", NEW_SHEET_DEFAULT_MODEL), createEffort(prefs.get("effort", NEW_SHEET_DEFAULT_EFFORT)))
+}
+
 /** The one-time migration's flag key in the new-chat sheet's prefs. */
 internal const val NEW_SHEET_DEFAULTS_MIGRATED = "defaults_v182"
 
@@ -127,11 +163,14 @@ internal fun migrateNewSheetDefaults(get: (String) -> String?, put: (String, Str
  *
  * No Console entry: consoles live only in Machines → Terminal (reference app 0.10.2).
  * [onCancel] adds the reference app's "Cancel" in the header.
+ * [spoken] (1.11.0, side key / "Talk to Claude"): what the user said becomes the first message and the chat starts by itself
+ * with the saved folder, model and effort, once the session list is in and Start is enabled; only once per [spoken].
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NewSheet(ui: ClaudeBoxUi, onClaude: (String, String, String, String?) -> Unit,
-                      onDismissError: () -> Unit, onCancel: (() -> Unit)? = null, machines: CBoxRouter? = null) {
+                      onDismissError: () -> Unit, onCancel: (() -> Unit)? = null, machines: CBoxRouter? = null,
+                      spoken: String? = null) {
     val context = LocalContext.current
     val prefs = remember(context) { NewSheetPrefs(context) }
     // 1.9.2 "Run on": folders, cap and the saved folder follow the picked machine (the PC's are the old ones).
@@ -142,7 +181,9 @@ internal fun NewSheet(ui: ClaudeBoxUi, onClaude: (String, String, String, String
     var cwd by remember(cwdKey) { mutableStateOf(prefs.get(cwdKey, NEW_SHEET_DEFAULT_CWD)) }
     var claudeModel by remember { mutableStateOf(prefs.get("model", NEW_SHEET_DEFAULT_MODEL)) }
     var effort by remember { mutableStateOf(prefs.get("effort", NEW_SHEET_DEFAULT_EFFORT)) }
-    var text by rememberSaveable { mutableStateOf("") }
+    val opus = remember(ui.usage) { opusVersions(prefs.get("opus_seen", ""), ui.usage?.sessions?.values?.map { it.model }.orEmpty()) }
+    LaunchedEffect(opus) { prefs.put("opus_seen", opus.joinToString(",")) }
+    var text by rememberSaveable { mutableStateOf(spoken.orEmpty()) }
     val folders = newSheetFolders(machineCwds)
     LaunchedEffect(machineCwds, cwdKey) { fixFolder(cwd, machineCwds)?.let { cwd = it; prefs.put(cwdKey, it) } }
     val opening = "new" in ui.busy
@@ -152,31 +193,34 @@ internal fun NewSheet(ui: ClaudeBoxUi, onClaude: (String, String, String, String
     val machineUp = cboxStartEnabled(machines, runOn, reach)
     val focus = LocalFocusManager.current
     Haptics(opening, ui.error)
+    fun start() {
+        focus.clearFocus()
+        val first = text.trim()
+        onClaude(fixFolder(cwd, machineCwds) ?: cwd, claudeModel, createEffort(effort), first.ifEmpty { null })
+    }
+    // 1.11.0: a spoken chat starts itself once; a failed start stays here with the words, Start to try again.
+    var spokenShown by rememberSaveable { mutableStateOf(spoken) }
+    var spokenStarted by rememberSaveable { mutableStateOf<String?>(null) }
+    val startEnabled = !opening && canCreate && machineUp
+    LaunchedEffect(spoken, startEnabled, ui.loaded) {
+        if (spoken == null || spokenStarted == spoken) return@LaunchedEffect
+        // The sheet was already open (something else typed): the new words replace it, once.
+        if (spokenShown != spoken) { text = spoken; spokenShown = spoken }
+        if (ui.loaded && startEnabled) { spokenStarted = spoken; start() }
+    }
 
     Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
-        SheetHeader("New tab", leading = onCancel?.let { "Cancel" to it })
+        if (onCancel != null) SheetHeader("New chat", leading = "Cancel" to onCancel)
+        else Text("New chat", Modifier.padding(horizontal = 20.dp).semantics { heading() }, style = Term.title17, color = TermColors.text)
         ui.error?.let { SheetErrorLine(it, onDismissError) }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            if (machines != null) CBoxRunOnRow(machines)
-            Group("Folder") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    folders.forEach { f ->
-                        FilterChip(shortCwd(f), f == cwd) { cwd = f; prefs.put(cwdKey, f) }
-                    }
-                }
-            }
-            Group("Model") {
-                FlatSegments(NEW_SHEET_MODELS, claudeModel) { claudeModel = it; prefs.put("model", it) }
-            }
-            Group("Effort") {
-                FlatSegments(NEW_SHEET_EFFORTS, effort) { effort = it; prefs.put("effort", it) }
-            }
-            Group("First message (optional)") {
-                Box(Modifier.fillMaxWidth().background(TermColors.raisedHigh, RoundedCornerShape(20.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp)) {
-                    BasicTextField(text, { text = it }, Modifier.fillMaxWidth(), minLines = 2, maxLines = 6,
+            .padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // What Claude should do comes first; the rest keeps the last choice, so New chat → Start is two taps.
+            run {
+                Box(Modifier.fillMaxWidth().background(TermColors.raisedHigh, CBoxShape.card)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    BasicTextField(text, { text = it }, Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
                         textStyle = Term.body.copy(color = TermColors.text), cursorBrush = SolidColor(TermColors.accent),
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                         decorationBox = { inner ->
@@ -187,13 +231,15 @@ internal fun NewSheet(ui: ClaudeBoxUi, onClaude: (String, String, String, String
                         })
                 }
             }
+            if (machines != null) CBoxRunOnRow(machines)
+            FolderRow(folders, cwd) { cwd = it; prefs.put(cwdKey, it) }
+            Choice("Model") { ModelChips(newSheetModels(opus), claudeModel) { claudeModel = it; prefs.put("model", rememberedModel(it)) } }
+            Choice("Effort") { FlatSegments(NEW_SHEET_EFFORTS, effort) { effort = it; prefs.put("effort", it) } }
             if (!canCreate) Text(liveLimitNote(cboxLiveLimitOn(machines, runOn, ui.store)), style = Term.small, color = Term.waiting)
-            StartButton(opening, enabled = !opening && canCreate && machineUp, dimmed = !canCreate || !machineUp) {
-                focus.clearFocus()
-                val first = text.trim()
-                onClaude(cwd, claudeModel, createEffort(effort), first.ifEmpty { null })
-            }
-            Text(newSheetFootnote(runOn, fellBackFrom, reach), style = Term.small, color = TermColors.dim)
+            HubButton(if (opening) "Starting Claude…" else "Start Claude", Modifier.fillMaxWidth().padding(top = 4.dp), enabled = startEnabled || opening,
+                busy = opening) { start() }
+            Text(newSheetFootnote(runOn, fellBackFrom, reach), style = Term.small, color = TermColors.dim, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -234,72 +280,73 @@ private fun SheetErrorLine(text: String, onDismiss: () -> Unit) {
     }
 }
 
-/** A titled group of the form (reference app `group`). */
+/** A choice's name and its options on one line. */
 @Composable
-private fun Group(title: String, content: @Composable () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, style = Term.small.copy(fontWeight = FontWeight.SemiBold), color = TermColors.dim)
-        content()
+private fun Choice(title: String, content: @Composable () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.padding(start = 4.dp).width(52.dp), style = Term.label, color = TermColors.dim)
+        Box(Modifier.weight(1f)) { content() }
     }
 }
 
-/** The lighter fill of a selected chip / segment (reference app `Theme.card2`): the user sets surfaceVariant above raisedHigh. */
-private val selectedFill: Color @Composable get() = MaterialTheme.colorScheme.surfaceVariant
-
-/**
- * reference app `FilterChip`: a 30 dp capsule; selected = text colour on the lighter fill with a faint ring, others dim. Laid out
- * 30 dp tall (rows 6 dp apart, as on the reference app); Compose widens the touch target to the 48 dp minimum by itself.
- */
-@Composable
-private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    val haptic = LocalHapticFeedback.current
-    Text(label, style = Term.small.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
-        color = if (selected) TermColors.text else TermColors.dim, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.height(30.dp).clip(CircleShape)
-            .background(if (selected) selectedFill else TermColors.raisedHigh)
-            .border(1.dp, if (selected) TermColors.text.copy(alpha = 0.18f) else Color.Transparent, CircleShape)
-            .semantics { this.selected = selected }
-            .clickable(role = Role.RadioButton) { haptic.performHapticFeedback(HapticFeedbackType.SegmentTick); onClick() }
-            .padding(horizontal = 12.dp, vertical = 6.dp))
+/** A chip's name for a folder: its last part; the whole short path when two folders end the same. */
+internal fun folderChip(cwd: String, all: List<String>): String {
+    fun last(p: String) = p.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifEmpty { shortCwd(p) }
+    return if (all.count { last(it) == last(cwd) } > 1) shortCwd(cwd) else last(cwd)
 }
 
-/** reference app `FlatSegments`: a raised track, the selected item a lighter pill (32 dp tall in a 38 dp track). */
+/** The folders in one sideways row by name, opened at the picked one, whose whole path stands under them. */
 @Composable
-private fun FlatSegments(items: List<Pair<String, String>>, selection: String, onSelect: (String) -> Unit) {
+private fun FolderRow(folders: List<String>, cwd: String, onPick: (String) -> Unit) {
     val haptic = LocalHapticFeedback.current
-    Row(Modifier.fillMaxWidth().height(38.dp).background(TermColors.raisedHigh, RoundedCornerShape(12.dp)).padding(horizontal = 1.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+    val picked = remember { BringIntoViewRequester() }
+    LaunchedEffect(Unit) { picked.bringIntoView() }
+    Column {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            folders.forEach { f ->
+                HubChip(folderChip(f, folders), f == cwd, (if (f == cwd) Modifier.bringIntoViewRequester(picked) else Modifier)
+                    .semantics { contentDescription = shortCwd(f) }, icon = Glyphs.Folder) {
+                    haptic.performHapticFeedback(HapticFeedbackType.SegmentTick); onPick(f)
+                }
+            }
+        }
+        Text("Runs in " + shortCwd(cwd), Modifier.padding(start = 4.dp, top = 6.dp), style = Term.label, color = TermColors.dim, maxLines = 1,
+            overflow = TextOverflow.MiddleEllipsis)
+    }
+}
+
+/** The models as chips on as many lines as they need: with the Opus versions they are too many for one pill. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModelChips(items: List<Pair<String, String>>, selection: String, onSelect: (String) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items.forEach { (value, label) ->
-            val on = value == selection
-            Box(Modifier.weight(1f).fillMaxHeight().semantics { selected = on }
-                .clickable(role = Role.Tab) {
-                    if (!on) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                    onSelect(value)
-                }
-                .padding(vertical = 3.dp, horizontal = 2.dp)) {
-                Box(Modifier.fillMaxWidth().fillMaxHeight().background(if (on) selectedFill else Color.Transparent, RoundedCornerShape(9.dp)),
-                    contentAlignment = Alignment.Center) {
-                    Text(label, style = Term.body.copy(fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium),
-                        color = if (on) TermColors.text else TermColors.dim, maxLines = 1)
-                }
+            HubChip(label, value == selection) {
+                if (value != selection) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                onSelect(value)
             }
         }
     }
 }
 
-/** reference app `PrimaryButtonStyle` "Start Claude": full width, accent fill; spinner + "Starting Claude…" while busy. */
+/** The options as one pill; the picked one is filled. 44 dp tall, so every option is a full touch target. */
 @Composable
-private fun StartButton(busy: Boolean, enabled: Boolean, dimmed: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().alpha(if (dimmed) 0.5f else 1f)
-        .background(TermColors.accent, RoundedCornerShape(12.dp))
-        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-        .padding(vertical = 14.dp),
-        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-        if (busy) {
-            CircularProgressIndicator(Modifier.size(14.dp), color = TermColors.bg, strokeWidth = 1.5.dp)
-            Box(Modifier.size(8.dp))
+private fun FlatSegments(items: List<Pair<String, String>>, selection: String, onSelect: (String) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val c = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().height(44.dp).clip(CBoxShape.pill).background(TermColors.raisedHigh).padding(4.dp)) {
+        items.forEach { (value, label) ->
+            val on = value == selection
+            val fill by animateColorAsState(if (on) c.primaryContainer else c.primaryContainer.copy(alpha = 0f), HubMotion.fade(), label = "option")
+            Box(Modifier.weight(1f).fillMaxHeight().clip(CBoxShape.pill).background(fill).semantics { selected = on }
+                .clickable(role = Role.Tab) {
+                    if (!on) haptic.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onSelect(value)
+                }, contentAlignment = Alignment.Center) {
+                Text(label, style = Term.label.copy(fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium),
+                    color = if (on) c.onPrimaryContainer else TermColors.dim, maxLines = 1)
+            }
         }
-        Text(if (busy) "Starting Claude…" else "Start Claude",
-            style = Term.strong.copy(fontSize = 16.sp), color = TermColors.bg)
     }
 }

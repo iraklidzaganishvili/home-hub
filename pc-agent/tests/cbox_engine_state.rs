@@ -773,19 +773,19 @@ fn answered_resets_back_to_default() {
 // ---------------------------------------------------------------------------------------------
 
 /// Pid-file-only path (no hooks): a first turn of a launch whose `busy` the poll missed goes
-/// Idle → (pid waiting) → Waiting → (pid busy) → Working with turn_at still 0, so a later pid
-/// `idle` can't prove freshness and does not end it; the transcript's turn end does.
+/// Idle → (pid waiting) → Waiting → (pid busy) → Working with turn_at still 0. Live state (F4,
+/// state-design.md B3): a later pid `idle` (newer than every status applied) ends it anyway; it
+/// used to need the transcript's turn end, which left a restarted chat stuck `working`.
 #[test]
-fn pid_only_first_turn_seen_as_waiting_needs_the_transcript_to_end() {
+fn pid_only_first_turn_seen_as_waiting_is_ended_by_a_newer_pid_idle() {
     let s = State { phase: Phase::Idle, started: true, handed: true, ..State::default() };
     let (s, _) = run(&s, sf(Status::Waiting, Some(101.0), Some("permission")));
     assert_eq!(s.phase, Phase::Waiting);
     let (s, fx) = run(&s, sf(Status::Busy, Some(102.0), None));
     assert_eq!((s.phase, fx.as_slice()), (Phase::Working, &[K][..]));
     assert_eq!(s.turn_at, 0.0);
-    let (s, fx) = run(&s, sf(Status::Idle, Some(110.0), None));
-    assert_eq!(s.phase, Phase::Working, "pid idle alone does not end it");
-    assert!(fx.is_empty());
+    let (s, _) = run(&s, sf(Status::Idle, Some(110.0), None));
+    assert_eq!(s.phase, Phase::Idle, "a newer pid idle ends a turn whose start is unknown");
     let (s, _) = run(&s, tr(Rec::TurnEnd, 110.0));
     assert_eq!(s.phase, Phase::Idle);
 }

@@ -33,6 +33,14 @@ pub struct Message {
     /// Tree nodes launched from this turn (filled by the session layer).
     pub agents: Vec<Value>,
     pub sites: Vec<Value>,
+    /// Assistant only (plan 3.1): the reply in the order it ran: text, tool, thinking, note,
+    /// compacted, recap and elided blocks.
+    /// Bounded per message; left out of the JSON when empty, so old app builds see no change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Value>,
+    /// Assistant only (plan 3.5): how long the turn took (Claude Code's `turn_duration`), once over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_secs: Option<u64>,
 }
 
 /// Raw markers seen while reading a transcript (`TranscriptReader::events`).
@@ -134,6 +142,10 @@ pub struct Prompt {
     /// cut to the bound. The phone then points at the terminal for the rest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
+    /// Claude Code's `/model` list, whose digit and Enter also save the pick as the default for
+    /// every new session. A choice from the phone presses `s` there instead: this chat only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

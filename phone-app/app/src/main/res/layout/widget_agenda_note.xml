@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A line that is not an item: nothing to do, "+3 more", before the first sync. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/agenda_note"
+    android:layout_width="match_parent"
+    android:layout_height="0dp"
+    android:layout_weight="1"
+    android:background="@drawable/agenda_widget_press"
+    android:ellipsize="end"
+    android:gravity="center_vertical"
+    android:maxLines="5"
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:text="@string/agenda_widget_first"
+    android:textColor="#D3BCAD"
+    android:textSize="13sp" />

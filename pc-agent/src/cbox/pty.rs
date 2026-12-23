@@ -2248,10 +2248,16 @@ impl PtyHost {
     }
 
     /// Launch `spec` as a pane in the user's WezTerm mux (`launch` = the launch id, for its record) and
-    /// host it under `name`, like [`PtyHost::spawn`].
-    pub fn spawn_mux(&self, name: &str, owner: &str, launch: &str, spec: Spawn, mux: &Arc<super::mux::Mux>) -> Result<Arc<PtyProc>, String> {
+    /// host it under `name`, like [`PtyHost::spawn`]. `spare`: the warm spare's pane, out of sight
+    /// ([`super::mux::Mux::launch_spare`]).
+    pub fn spawn_mux(&self, name: &str, owner: &str, launch: &str, spec: Spawn, mux: &Arc<super::mux::Mux>, spare: bool)
+        -> Result<Arc<PtyProc>, String> {
         self.with_name(name, || {
-            let record = mux.launch(name, owner, launch, &spec.argv, &spec.cwd, &spec.env, &spec.env_remove)?;
+            let record = if spare {
+                mux.launch_spare(name, owner, launch, &spec.argv, &spec.cwd, &spec.env, &spec.env_remove)?
+            } else {
+                mux.launch(name, owner, launch, &spec.argv, &spec.cwd, &spec.env, &spec.env_remove)?
+            };
             let io = mux.pane_io(&record);
             PtyProc::start_pane(name, owner, io.clone()).inspect_err(|_| {
                 let _ = super::pty::PaneIo::kill(&*io);

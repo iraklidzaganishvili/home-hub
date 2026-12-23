@@ -1,0 +1,14 @@
+# Words whisper should expect: LocalWhisper sends them to the model as its prompt. Add your own names and terms.
+Claude
+Claude Code
+Opus
+Sonnet
+MCP server
+GitHub
+Tailscale
+Hyprland
+tmux
+Whisper
+pull request
+word list
+docs

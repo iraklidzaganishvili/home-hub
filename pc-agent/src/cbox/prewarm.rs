@@ -15,12 +15,13 @@
 //! spare). A new spare starts on a later tick.
 //!
 //! A spare exists only while the phone app was used in the last [`ACTIVE_WINDOW`] (any
-//! authenticated `/api/cbox` request, [`Manager::touch`]) and while one more session fits under
+//! authenticated `/api/cbox` request but a background usage read, [`Manager::touch`]) and while one more session fits under
 //! `max_live`; then it is killed with its process tree. Claude writes no transcript before the
 //! first message (checked with Claude Code 2.1.330: idle 8 s with `--session-id`, no
 //! `<sid>.jsonl`), so a spare leaves no empty chat anywhere; its own `cbox/<id>` dir is removed.
-//! Mux hosting (WP-C): the spare is a pane in the mux's background workspace (`spawn_launch`), a
-//! drop kills that pane (`kill_now` → kill-pane, run-claude's Job takes the tree), and its Claude
+//! Mux hosting (WP-C): the spare is a tab of the Phone Chats window like any chat (the user 12-03); a
+//! spare an older build parked in `mux::SPARE_WORKSPACE` is moved there when it becomes a chat
+//! ([`Manager::spare_to_chats`]). A drop kills that pane (`kill_now` → kill-pane, run-claude's Job takes the tree), and its Claude
 //! is a host process, so the server's own-pid list keeps it out of PC-chat discovery. A spare
 //! re-adopted by a restarted agent is no spare any more: the orphan sweep kills it.
 //! A child module of `sessions` (it uses the manager's private state).
@@ -178,6 +179,16 @@ impl Manager {
             return;
         };
         let Some(proc) = spare.proc.clone() else { return }; // its spawn is still running
+        // the user typed into the spare on the PC (its tab in the Phone Chats workspace, the user 12-01: the
+        // phone listed it only once a New chat adopted it). It is his chat now: listed and
+        // published like a create's, never dropped or handed to a create as a fresh chat. Checked
+        // before every drop below; a blocked registry keeps it as it is until it can be saved.
+        if self.spare_used(spare) {
+            if !inner.blocked {
+                self.warm_promote(inner, proc);
+            }
+            return;
+        }
         if let Some(why) = unwanted {
             self.warm_drop(inner, why, false);
             return;
@@ -245,6 +256,53 @@ impl Manager {
         }
     }
 
+    /// Claude wrote the spare's transcript: someone sent it a message (Claude writes none before
+    /// the first one, see the module doc), so it is no blank spare any more.
+    fn spare_used(&self, spare: &Spare) -> bool {
+        self.conf.projects_dir().join(cwd_slug(&spare.cwd)).join(format!("{}.jsonl", spare.id)).is_file()
+    }
+
+    /// A spare used on the PC becomes a session of its own options, as a create adopting it would
+    /// (`create_locked`), without a first message. It may pass `max_live`: killing a chat the user is
+    /// using would be worse. A failed save puts it back in the spare slot (tried again next tick).
+    fn warm_promote(&self, mut inner: MutexGuard<'_, Inner>, proc: Arc<PtyProc>) {
+        let Some(spare) = inner.warm.spare.take() else { return };
+        let id = spare.id.clone();
+        let mut session = self.fresh_session(&id, &spare.cwd, spare.model.as_deref(), spare.effort.as_deref());
+        self.commit_launch(&mut inner, &mut session, proc, spare.launch.clone());
+        self.warm_adopted(&mut inner, &id, &spare);
+        let session = inner.reg.put(session);
+        if !self.save(&mut inner) {
+            self.roll_back(&mut inner, None, &id);
+            inner.warm.spare = Some(spare);
+            return;
+        }
+        (self.log)(&format!("cbox {}: the warm spare was used on the PC: listed as a chat", pty_name(&id)));
+        self.bus.publish("session", json!({"session": self.outward(session)}));
+        drop(inner);
+        self.wake_monitor();
+        self.spare_to_chats(&id);
+    }
+
+    /// Mux hosting: the spare that just became chat `id` (adopted by a create, or used on the PC)
+    /// leaves its own workspace for the Phone Chats window ([`super::mux::Mux::move_to_chats`]).
+    /// On a thread of its own, with no lock held: neither the create's answer nor the first
+    /// message waits for the two cli calls (~0.1 s on pc). A failed move is logged; the chat
+    /// works the same from the spare workspace (Show on PC switches to wherever its tab is).
+    pub(super) fn spare_to_chats(&self, id: &str) {
+        let Some(mux) = self.mux() else { return };
+        let (name, log) = (pty_name(id), self.log.clone());
+        let moved = std::thread::Builder::new().name("cbox-spare-move".into()).spawn(move || {
+            let Some(r) = mux.record(&name) else { return };
+            if let Err(e) = mux.move_to_chats(r.pane, r.generation()) {
+                log(&format!("cbox {name}: its tab stays in the spare workspace: {e}"));
+            }
+        });
+        if moved.is_err() {
+            (self.log)(&format!("cbox {}: its tab stays in the spare workspace (no thread)", pty_name(id)));
+        }
+    }
+
     /// The spare's SessionStart hook row came (read without consuming: the session that adopts
     /// it reads the same rows).
     fn spare_hooked(&self, spare: &Spare) -> bool {
@@ -276,7 +334,7 @@ impl Manager {
         let id = self.fresh_id(&inner);
         let session = self.fresh_session(&id, &cwd, model.as_deref(), effort.as_deref());
         let plan = match self.reserve_launch(&mut inner, &session, false) {
-            Ok(plan) => plan,
+            Ok(plan) => LaunchPlan { spare: true, ..plan },
             Err(_) => {
                 inner.rt.remove(&id);
                 return;
@@ -373,6 +431,10 @@ impl Manager {
         inner.warm.want = Some(SpareOpts { cwd: cwd.to_owned(), model: model.map(str::to_owned), effort: effort.map(str::to_owned) });
         let spare = inner.warm.spare.as_ref()?;
         let proc = spare.proc.clone().filter(|p| p.exit_code().is_none())?;
+        // Used on the PC since the last tick: the user's chat, never a create's blank one.
+        if self.spare_used(spare) {
+            return None;
+        }
         if !(SpareOpts { cwd: spare.cwd.clone(), model: spare.model.clone(), effort: spare.effort.clone() }).same(cwd, model, effort) {
             return None;
         }

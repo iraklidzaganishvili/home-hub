@@ -54,7 +54,7 @@ class ClaudeBoxTreeUiTest : CBoxUiTestBase() {
         val turn = text("On it — launching agents.").fetchSemanticsNode().boundsInRoot
         val top = row("coder").fetchSemanticsNode().boundsInRoot
         assertTrue("tree is inline under its turn (turn bottom ${turn.bottom} <= tree top ${top.top})", turn.bottom <= top.top + 1)
-        tab("one").assert(hasText("4")) // the chip's running count (1.8.1: the status line folded into ⋮)
+        text("4 agents ›", substring = true).assertIsDisplayed() // R1 1.4: the count lives in the status strip
         // Layout: coder → (Explore → codex), agy; Codex nests under the agent that launched it.
         assertEquals("", row("coder").textValue().substringBefore("●"))
         assertEquals("├ ", row("Explore").textValue().substringBefore("●"))
@@ -86,12 +86,11 @@ class ClaudeBoxTreeUiTest : CBoxUiTestBase() {
     @Test
     fun treeEventReplacesTheTreeAndTheStatusLineCountsRunningAgents() {
         launchWithTree()
-        tab("one").assert(hasText("4"))
+        text("4 agents ›", substring = true).assertIsDisplayed()
         val done = tree().map { if (it.id == "cx") it.copy(state = CBoxNode.State.Done, ended = t0 - 1, badge = "DONE") else it }
         h.push(CBoxEvent.Tree("s1", done, wallNow()), "e-1")
         idle()
-        tab("one").assert(hasText("3"))
-        rule.onNodeWithContentDescription("Agent tree · 3 agents").assertIsDisplayed()
+        text("3 agents ›", substring = true).assertIsDisplayed()
         assertTrue(row("codex").textValue().startsWith("│ └ ✓ codex  Done · "))
     }
 
@@ -142,10 +141,11 @@ class ClaudeBoxTreeUiTest : CBoxUiTestBase() {
     }
 
     @Test
-    fun agentTreeKeyOpensTheSheetEvenWithNoAgents() {
+    fun theMenusAgentsOpensTheSheetEvenWithNoAgents() {
         add(session("s1", "one"), assistant("a1", 1, "idle"))
         launch()
-        clickDesc("Agent tree")
+        clickDesc("More")
+        click("Agents")
         text("No agents in this chat yet").assertIsDisplayed() // reference app CBoxTreeSheet empty state
         text("Sub-agents and Codex jobs show up here while they run.").assertIsDisplayed()
     }

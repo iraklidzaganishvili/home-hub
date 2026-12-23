@@ -5,6 +5,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.performClick
@@ -38,7 +39,7 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
         h.push(CBoxEvent.Message("s1", assistant("a1", 2, "Roses", CBoxMessage.Status.Streaming)), "e-2")
         idle()
         text("Roses").assertIsDisplayed()
-        text("✻ Cogitating… (3s · ↓ 120 tokens)").assertIsDisplayed() // Claude's own line, verbatim (reference app)
+        text("Cogitating").assertIsDisplayed() // R1 1.2: Claude's spinner, parsed into the pinned strip
         h.push(CBoxEvent.Message("s1", assistant("a1", 2, "Roses are red, violets are blue", CBoxMessage.Status.Streaming)), "e-3")
         idle()
         text("Roses are red, violets are blue").assertIsDisplayed()
@@ -149,18 +150,15 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
         add(session("s1", "one", CBoxState.Waiting).copy(prompt = permission(4)), user("u1", 1, "clean up"))
         launch()
         text("Bash command").assertIsDisplayed()
-        // The status line says only "needs you" (reference app); the card shows the dialog behind "Show screen".
-        assertEquals(0, count("rm -rf build/", substring = true))
-        rule.onNodeWithText("Show screen").performScrollTo().performClick(); idle()
+        // R1 1.3: what is asked is on the card without a tap (no "Show screen"); the options and Terminal stay in view.
         assertEquals(1, count("rm -rf build/", substring = true))
-        // Robolectric's 320×470 dp window is short: the docked card scrolls past 60 % of the chat's height.
-        rule.onNodeWithText("Hide screen").performScrollTo().assertIsDisplayed()
-        rule.onNodeWithText("Raw screen").performScrollTo().assertIsDisplayed()
+        assertEquals(0, count("Show screen"))
+        rule.onNodeWithText("Terminal ›").assertIsDisplayed()
         assertTabState("one", "needs you") // 1.8.1: the chip's state word (no status line); the ask is on the card
         text("Answer the prompt above first").assertExists() // composer reason (reference app CBoxComposerGate)
         type("ignore that")
         sendKey().assertIsNotEnabled()
-        rule.onNodeWithText("No, and tell Claude").performScrollTo().performClick(); idle()
+        rule.onNodeWithText("No, and tell Claude").assertIsDisplayed().performClick(); idle() // the deny option is on screen without scrolling (R1 1.3)
         assertTrue(fake.calls.toString(), "choose s1 4 no" in fake.calls)
         assertEquals("card gone once answered", 0, count("Bash command"))
         sendKey().assertIsEnabled()
@@ -191,7 +189,7 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
         idle()
         text("Write file").assertIsDisplayed()
         assertEquals(0, count("Prompt changed — check it and pick again"))
-        rule.onNodeWithText("Yes").performScrollTo().performClick(); idle()
+        rule.onNodeWithText("Yes").performClick(); idle()
         assertTrue(fake.calls.toString(), "choose s1 6 yes" in fake.calls)
     }
 
@@ -205,7 +203,7 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
             selectTab("tab$i")
             fake.failNext["choose"] = httpError(409, code)
             fake.onSnapshot = { id -> if (id == "s$i") fake.change(id) { it.copy(prompt = permission(rev + 1, "Fresh $code")) } }
-            rule.onNodeWithText("Yes").performScrollTo().performClick(); idle()
+            rule.onNodeWithText("Yes").performClick(); idle()
             assertTrue(fake.calls.toString(), "choose s$i $rev yes" in fake.calls)
             text("Fresh $code").assertIsDisplayed()
             assertEquals(code, 1, count("Prompt changed — check it and pick again"))
@@ -247,7 +245,7 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
         assertEquals("only the last 20 rows", 0, count("screen row 5\n", substring = true))
         assertFalse(rule.onAllNodes(androidx.compose.ui.test.hasText("screen row 1\n", substring = true), useUnmergedTree = true)
             .fetchSemanticsNodes().isNotEmpty())
-        rule.onNodeWithContentDescription("Key Enter").performClick(); idle()
+        rule.onNodeWithContentDescription("Key Enter").performScrollTo().performClick(); idle()
         assertTrue(fake.calls.toString(), "keys s1 [Enter]" in fake.calls)
         assertEquals(0, count("TERMINAL", substring = true))
     }
@@ -266,7 +264,7 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
         }
         val snaps = fake.calls.count { it.startsWith("session s1") }
         fake.onSnapshot = { id -> fake.change(id) { it.copy(prompt = CBoxPrompt(lines = listOf("fresh frame"))) } }
-        rule.onNodeWithText("Refresh").performScrollTo().performClick(); idle()
+        rule.onNodeWithContentDescription("Refresh").performScrollTo().performClick(); idle()
         assertTrue(fake.calls.count { it.startsWith("session s1") } > snaps)
         text("fresh frame", substring = true).assertExists()
         assertEquals(0, count("TERMINAL", substring = true))
@@ -291,8 +289,8 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
     fun theCardsRawScreenOpensTheTerminalAndHasNoEscKey() {
         add(session("s1", "one", CBoxState.Waiting).copy(prompt = permission(4)), user("u1", 1, "clean up"))
         launch()
-        assertEquals("the reference app's card has no Esc key", 0, count("Esc", substring = true))
-        rule.onNodeWithText("Raw screen").performScrollTo().performClick(); idle()
+        assertEquals("reference app's card has no Esc key", 0, count("Esc", substring = true))
+        rule.onNodeWithText("Terminal ›").performClick(); idle()
         assertTrue(h.terminals.any { it == com.ikohub.claude.CBoxTermTarget.Session("s1") })
     }
 
@@ -313,8 +311,11 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
             CBoxMessage("a1", 2, CBoxMessage.Role.Assistant, "hello", model = "opus"),
             CBoxMessage("a2", 3, CBoxMessage.Role.Assistant, "oops", status = CBoxMessage.Status.Error, error = "rate limited"))
         launch()
-        assertEquals("every finished reply has Copy and Share", 2, count("Copy"))
-        assertEquals(2, count("Share"))
+        // R2 2.2: Copy / Share are icon keys now, labelled for TalkBack. 12-03: only under the latest reply; the older
+        // one offers them from its meta line.
+        assertEquals("only the latest reply has Copy and Share keys", 1,
+            rule.onAllNodesWithContentDescription(com.ikohub.claude.COPY_REPLY).fetchSemanticsNodes().size)
+        assertEquals(1, rule.onAllNodesWithContentDescription(com.ikohub.claude.SHARE_REPLY).fetchSemanticsNodes().size)
         text("opus").assertIsDisplayed()
         text("rate limited").assertIsDisplayed()
     }
@@ -324,7 +325,7 @@ class ClaudeBoxChatUiTest : CBoxUiTestBase() {
         add(session("s1", "one").copy(cwd = "C:\\Users\\user\\proj"))
         launch()
         text("Nothing here yet").assertIsDisplayed()
-        text("Runs in ~\\proj on the PC. Type below; ⋮ → Raw screen shows Claude's real screen.").assertIsDisplayed()
+        text("Runs in ~\\proj on the PC. Type your message below.").assertIsDisplayed()
     }
 
     @Test

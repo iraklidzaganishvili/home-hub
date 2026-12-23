@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The agenda on the home screen (AgendaWidget fills it). Only views RemoteViews allows, and it reads well before the first
+  fill. The rows share the height the launcher really gives, so a wrong size report squeezes them and never cuts one off.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/agenda_widget_bg"
+    android:clipToOutline="true"
+    android:orientation="vertical"
+    android:paddingBottom="6dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/agenda_date"
+            style="@style/AgendaWidgetDate"
+            android:background="@drawable/agenda_widget_press"
+            android:text="@string/agenda_widget_label" />
+
+        <ImageView
+            android:id="@+id/agenda_add"
+            android:layout_width="52dp"
+            android:layout_height="match_parent"
+            android:background="@drawable/agenda_widget_press"
+            android:contentDescription="Add to the agenda"
+            android:scaleType="center"
+            android:src="@drawable/agenda_widget_add" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/agenda_rows"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <include layout="@layout/widget_agenda_note" />
+    </LinearLayout>
+</LinearLayout>

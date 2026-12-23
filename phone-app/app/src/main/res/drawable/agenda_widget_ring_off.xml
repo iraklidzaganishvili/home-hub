@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A check box draws its button at its left edge, so the 16 dp margin and the gap to the title are in the picture. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="24dp" android:viewportWidth="48" android:viewportHeight="24">
+    <path android:pathData="M26,12m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0"
+        android:strokeWidth="1.8" android:strokeColor="#FFFFFF" />
+</vector>

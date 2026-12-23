@@ -71,7 +71,11 @@ abstract class CBoxUiTestBase {
     internal fun click(t: String, substring: Boolean = false) { rule.onNodeWithText(t, substring = substring).performClick(); idle() }
     /** Long-press a tab on its title side (the open tab's right end is its ✕ key). */
     /** 1.9.0: the top row's session button (current chat's dot + name + ▾) opens the full-screen sessions list. */
-    internal fun openSessions() { rule.onNodeWithTag(CBOX_SESSION_BUTTON).performClick(); idle() }
+    internal fun openSessions() { if (!listShown()) rule.onNodeWithTag(CBOX_SESSION_BUTTON).performClick(); idle() }
+    /** The list of chats is on screen (by itself while no chat is open). */
+    internal fun listShown() = rule.onAllNodes(hasTestTag(com.ikohub.claude.CBOX_CHATS)).fetchSemanticsNodes().isNotEmpty()
+    /** Back leaves the list for the open chat. */
+    internal fun closeSessions() { androidx.test.espresso.Espresso.pressBack(); idle() }
     /** A row of the open sessions screen. */
     internal fun sessionRow(title: String) = rule.onNode(hasText(title) and hasTestTag(CBOX_SESSION_ROW))
     /** Opens chat [title] through the sessions screen (1.8 tapped its chip). */
@@ -87,6 +91,8 @@ abstract class CBoxUiTestBase {
     internal fun newTab() { openSessions(); rule.onNodeWithText(NEW_CHAT).performClick(); idle() }
     /** ⋮ ("More", 1.8.1: one menu for the open tab and the screen) on the top row, then [item]. */
     internal fun sessionMenu(item: String) { clickDesc("More"); click(item) }
+    /** 12-03: End waits behind "Chat ended · Undo"; this sends the waiting End now (as leaving the tab would). */
+    internal fun sendWaitingEnd() { rule.runOnIdle { h.model.undo.flush() }; idle() }
     internal fun composer() = rule.onNode(hasSetTextAction())
     /** The top row's session button showing chat [title] (merged: state word = stateDescription, running count in its text). */
     internal fun tab(title: String) = rule.onNode(hasText(title) and hasTestTag(CBOX_SESSION_BUTTON))

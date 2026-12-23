@@ -27,11 +27,15 @@ use super::pidfile::ProcTable;
 use super::registry::{HookRecord, HookRegistry};
 use super::wezpane::{self, CliRunner, Pane, SockGen, Wez};
 
-/// The background workspace phone chats and spares live in (the GUI never shows it by itself).
+/// The background workspace phone chats live in (the GUI never shows it by itself).
 /// Never "Claude Box": that is the Show-on-PC viewer's workspace (`viewer::WORKSPACE`), which the user's
 /// GUI may be showing, and then every chat and spare spawned here pops up as a window on their screen.
 pub const WORKSPACE: &str = "Phone Chats";
-/// the user's own workspace (WezTerm's default name): their chats resumed after a mux restart go here.
+/// Where `pc-sync` builds parked the warm spare. the user 12-03: the spare is a tab of the Phone Chats
+/// window again, so nothing launches here now; a pane still found here (an older build's spare) is
+/// moved into Phone Chats when it becomes a chat ([`Mux::move_to_chats`]).
+pub const SPARE_WORKSPACE: &str = "Phone Chats spare";
+/// the user's own workspace (WezTerm's default name): his chats resumed after a mux restart go here.
 pub const OWN_WORKSPACE: &str = "default";
 /// The scheduled task that starts the mux (the only way we ever start it).
 pub const MUX_TASK: &str = "WezTermMux";
@@ -52,7 +56,9 @@ pub struct Schtasks;
 
 impl TaskRunner for Schtasks {
     fn run_task(&self, name: &str) -> Result<(), String> {
-        let mut cmd = std::process::Command::new("schtasks");
+        // Absolute path: never resolve `schtasks` through PATH / the cwd.
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut cmd = std::process::Command::new(std::path::PathBuf::from(root).join(r"System32\schtasks.exe"));
         cmd.args(["/run", "/tn", name]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         #[cfg(windows)]
         {
@@ -152,13 +158,24 @@ pub struct Mux {
     log: Log,
     /// The SessionStart hook records (the user's own chats are resumed from them after a mux restart).
     records: std::sync::OnceLock<Arc<HookRegistry>>,
+    /// `<runtime>\wez-requests`, served by the hook in the user's GUI (`wezterm-hook.lua`): Show on PC asks
+    /// it to bring a chat's workspace up in his window (unset: a chat in another workspace is refused).
+    gui_requests: std::sync::OnceLock<PathBuf>,
 }
+
+/// How long Show on PC waits for the hook in the user's GUI to switch workspaces (it polls every 0.5 s).
+pub const SWITCH_WAIT: Duration = Duration::from_secs(5);
 
 impl Mux {
     pub fn new(cli: Arc<dyn CliRunner + Send + Sync>, home: PathBuf, procs: Arc<dyn ProcTable + Send + Sync>, tasks: Arc<dyn TaskRunner>,
                dir: PathBuf, exe: PathBuf, log: Log) -> Arc<Self> {
         Arc::new(Mux { cli, home, procs, tasks, dir, exe, workspace: WORKSPACE.into(), last_ensure: Mutex::new(None), log,
-                       records: std::sync::OnceLock::new() })
+                       records: std::sync::OnceLock::new(), gui_requests: std::sync::OnceLock::new() })
+    }
+
+    /// Where the GUI hook takes requests (set once).
+    pub fn set_gui_requests(&self, dir: PathBuf) {
+        let _ = self.gui_requests.set(dir);
     }
 
     /// Where the hook records are (set once; unset = the user's own chats are never resumed).
@@ -290,19 +307,40 @@ impl Mux {
         self.dir.join(format!("{name}.pane.json"))
     }
 
-    /// `wezterm cli spawn --new-window --workspace "Phone Chats" --cwd <cwd> -- cmd /d /c start ""
-    /// /b /wait <pc-agent.exe> run-claude <spec>`. pc-agent.exe is a GUI-subsystem program, so a
-    /// console program (cmd) owns the pane's console and waits for it; `run-claude` attaches to it.
+    /// `wezterm cli spawn --window-id <the workspace's window> --cwd <cwd> -- cmd /d /c start ""
+    /// /b /wait <pc-agent.exe> run-claude <spec>`: a new TAB in the workspace's (lowest-id) window, or
+    /// `--new-window --workspace <workspace>` when it has none. One window per workspace: the user's GUI
+    /// opens one OS window per mux window of a workspace it switches to, so a window per chat came
+    /// up as a window per chat on his screen. pc-agent.exe is a GUI-subsystem program, so a console
+    /// program (cmd) owns the pane's console and waits for it; `run-claude` attaches to it.
     /// Ok = the new mux pane id.
     pub fn spawn(&self, workspace: &str, spec_file: &Path, cwd: &Path) -> Result<u64, String> {
         let (wez, _) = self.wez()?;
         let cwd_s = cwd.to_string_lossy().into_owned();
         let exe = self.exe.to_string_lossy().into_owned();
         let spec = spec_file.to_string_lossy().into_owned();
-        let args = ["spawn", "--new-window", "--workspace", workspace, "--cwd", &cwd_s, "--",
-                    "cmd.exe", "/d", "/c", "start", "\"\"", "/b", "/wait", &exe, "run-claude", &spec];
+        let panes = wez.list()?;
+        // A spare always gets a window of its own: a move then takes exactly it (its window closes).
+        let window = panes.iter().filter(|p| p.workspace == workspace && workspace != SPARE_WORKSPACE).map(|p| p.window_id).min();
+        let window_s = window.map(|w| w.to_string());
+        let mut args: Vec<&str> = vec!["spawn"];
+        match &window_s {
+            Some(w) => args.extend(["--window-id", w.as_str()]),
+            None => args.extend(["--new-window", "--workspace", workspace]),
+        }
+        args.extend(["--cwd", &cwd_s, "--", "cmd.exe", "/d", "/c", "start", "\"\"", "/b", "/wait", &exe, "run-claude", &spec]);
+        // A new tab becomes its window's active one: when the user's GUI shows the chats' window, he keeps
+        // his tab. Only there: a pane of his own workspace is never touched.
+        let keep = window.filter(|_| workspace == self.workspace).and_then(|w| {
+            let f = self.gui_client()?.focused_pane_id?;
+            panes.iter().any(|p| p.pane_id == f && p.window_id == w).then_some(f)
+        });
         let out = wez.call_any(&args)?;
-        out.trim().parse::<u64>().map_err(|_| format!("wezterm spawn: no pane id in {:?}", out.trim()))
+        let pane = out.trim().parse::<u64>().map_err(|_| format!("wezterm spawn: no pane id in {:?}", out.trim()))?;
+        if let Some(f) = keep {
+            let _ = wez.call_any(&["activate-pane", "--pane-id", &f.to_string()]);
+        }
+        Ok(pane)
     }
 
     /// Launch `argv` in a new pane and wait for its report: the pane, both pids, the record (also
@@ -314,7 +352,45 @@ impl Mux {
         Ok(record)
     }
 
-    /// Resume one of the user's OWN chats (not a phone chat) after a mux restart: a pane in their default
+    /// [`Mux::launch`] for the warm spare: a tab of the Phone Chats window like any chat (the user 12-03),
+    /// so a create that takes it, or the user using it, moves nothing.
+    pub fn launch_spare(&self, name: &str, owner: &str, launch: &str, argv: &[String], cwd: &Path, env: &[(String, String)],
+                        env_remove: &[String]) -> Result<PaneRecord, String> {
+        let record = self.launch_in(&self.workspace, name, owner, launch, argv, cwd, env, env_remove)?;
+        write_json(&self.record_path(name), &record)?;
+        Ok(record)
+    }
+
+    /// The spare became a chat: its pane (of the mux run `generation`) becomes a tab of the Phone
+    /// Chats window (a new window of that workspace when it has none). The pane, its Claude and
+    /// its id stay as they are. Already in Phone Chats: nothing. the user keeps his tab in front when
+    /// his GUI shows that window. Refused (nothing run) when the mux restarted or the pane is gone.
+    pub fn move_to_chats(&self, pane: u64, generation: SockGen) -> Result<(), String> {
+        let wez = self.wez_at(generation)?;
+        let panes = wez.list()?;
+        let mine = panes.iter().find(|p| p.pane_id == pane).ok_or_else(|| wezpane::refusal(wezpane::TAB_GONE, "the chat's pane is gone"))?;
+        if mine.workspace == self.workspace {
+            return Ok(());
+        }
+        let window = panes.iter().filter(|p| p.workspace == self.workspace).map(|p| p.window_id).min();
+        let (id, window_s) = (pane.to_string(), window.map(|w| w.to_string()));
+        let mut args: Vec<&str> = vec!["move-pane-to-new-tab", "--pane-id", &id];
+        match &window_s {
+            Some(w) => args.extend(["--window-id", w.as_str()]),
+            None => args.extend(["--new-window", "--workspace", self.workspace.as_str()]),
+        }
+        let keep = window.and_then(|w| {
+            let f = self.gui_client()?.focused_pane_id?;
+            panes.iter().any(|p| p.pane_id == f && p.window_id == w).then_some(f)
+        });
+        wez.call_any(&args)?;
+        if let Some(f) = keep {
+            let _ = wez.call_any(&["activate-pane", "--pane-id", &f.to_string()]);
+        }
+        Ok(())
+    }
+
+    /// Resume one of the user's OWN chats (not a phone chat) after a mux restart: a pane in his default
     /// workspace, through `run-claude` like a phone chat, but with NO pane record: pc-agent never
     /// adopts, manages or kills it (re-adoption would hand it to the orphan sweep). It is their tab.
     pub fn launch_own(&self, name: &str, launch: &str, argv: &[String], cwd: &Path, env: &[(String, String)], env_remove: &[String])
@@ -405,18 +481,35 @@ impl Mux {
         self.show(r.pane, r.generation())
     }
 
-    /// Show the user's OWN chat's pane (a PC chat): activated only, never moved, and only when it is in
-    /// the workspace the GUI shows (activate-pane can't switch workspaces).
+    /// Show the user's OWN chat's pane (a PC chat): the same as a phone chat's ([`Mux::show`]).
     pub fn show_in_place(&self, pane: u64, generation: SockGen) -> Result<(), String> {
-        let wez = self.wez_at(generation)?;
-        let panes = wez.list()?;
-        let mine = panes.iter().find(|p| p.pane_id == pane).ok_or_else(|| wezpane::refusal(wezpane::TAB_GONE, "the chat's pane is gone"))?;
-        let gui = self.gui_client().ok_or("the WezTerm window is not open")?;
-        let focused = gui.focused_pane_id.and_then(|f| panes.iter().find(|p| p.pane_id == f)).ok_or("the WezTerm window shows no pane")?;
-        if mine.workspace != focused.workspace {
-            return Err(format!("the chat's tab is in the WezTerm workspace {:?}, the window shows {:?}", mine.workspace, focused.workspace));
+        self.show(pane, generation)
+    }
+
+    /// Ask the hook in the user's GUI to bring `workspace` up in his window and wait for its answer
+    /// ([`SWITCH_WAIT`]). The request is withdrawn when nothing answers.
+    fn switch_gui(&self, workspace: &str) -> Result<(), String> {
+        let dir = self.gui_requests.get().ok_or("the chat's tab is in another WezTerm workspace")?;
+        let body = serde_json::json!({"v": 1, "kind": "workspace", "name": workspace}).to_string();
+        let id = super::viewer::write_request(dir, &body).map_err(|e| format!("could not write the WezTerm request: {e}"))?;
+        let (request, answer) = (dir.join(format!("{id}.json")), dir.join(format!("{id}.result")));
+        let deadline = Instant::now() + SWITCH_WAIT;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&answer) {
+                let _ = std::fs::remove_file(&answer);
+                let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| "WezTerm sent an unreadable answer".to_owned())?;
+                if v["ok"] == true {
+                    return Ok(());
+                }
+                let why: String = v["error"].as_str().unwrap_or("failed").chars().filter(|c| !c.is_control()).take(80).collect();
+                return Err(format!("WezTerm: {why}"));
+            }
+            if Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&request);
+                return Err("the user's WezTerm did not switch to the chat's workspace (is the home hub line in .wezterm.lua?)".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        wez.call_any(&["activate-pane", "--pane-id", &pane.to_string()]).map(|_| ())
     }
 
     /// Records of panes that are still ours now: same mux run, pane listed, the Claude we launched
@@ -476,9 +569,11 @@ impl Mux {
         self.gui_client().is_some()
     }
 
-    /// Show `pane` (of the mux run `generation`) in the user's GUI: moved into the GUI's current window
-    /// as a new tab (once; a pane already there stays), then activated. Only `pane` is ever moved or
-    /// activated; the GUI's focused pane is only read.
+    /// Show `pane` (of the mux run `generation`) in the user's GUI where it lives: its tab is activated,
+    /// and when it is in another workspace than the GUI shows, the hook in his GUI switches his
+    /// window there (the cli can't), then the tab is activated once more. Never moved: a phone chat
+    /// stays a tab of the one "Phone Chats" window. Only `pane` is ever activated; the GUI's focused
+    /// pane is only read.
     pub fn show(&self, pane: u64, generation: SockGen) -> Result<(), String> {
         let wez = self.wez_at(generation)?;
         let panes = wez.list()?;
@@ -486,11 +581,13 @@ impl Mux {
         let gui = self.gui_client().ok_or("the WezTerm window is not open")?;
         let focused = gui.focused_pane_id.and_then(|f| panes.iter().find(|p| p.pane_id == f)).ok_or("the WezTerm window shows no pane")?;
         let id = pane.to_string();
-        if mine.window_id != focused.window_id {
-            let window = focused.window_id.to_string();
-            wez.call_any(&["move-pane-to-new-tab", "--pane-id", &id, "--window-id", &window])?;
+        wez.call_any(&["activate-pane", "--pane-id", &id])?;
+        if mine.workspace != focused.workspace {
+            self.switch_gui(&mine.workspace)?;
+            // The first activation may have reached his GUI before the switch.
+            wez.call_any(&["activate-pane", "--pane-id", &id])?;
         }
-        wez.call_any(&["activate-pane", "--pane-id", &id]).map(|_| ())
+        Ok(())
     }
 
     /// A bound pane for the pty mux backend.
@@ -737,7 +834,7 @@ mod win {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::pidfile::ProcInfo;
     use super::super::pty::PaneIo;
     use super::*;
@@ -932,30 +1029,98 @@ mod tests {
         assert!(after.iter().all(|v| v == "list" || v == "list-clients"), "only reads ran: {after:?}");
     }
 
+    /// The hook in the user's GUI, answering every request dropped into `dir` with `answer` until stopped.
+    /// Returns the request bodies it saw.
+    pub(crate) fn gui_hook(dir: PathBuf, answer: &'static str) -> (Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !s2.load(Ordering::SeqCst) {
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    let s = p.to_string_lossy().into_owned();
+                    if let Some(stem) = s.strip_suffix(".json") {
+                        if let Ok(body) = std::fs::read_to_string(&p) {
+                            let _ = std::fs::remove_file(&p);
+                            seen.push(body);
+                            std::fs::write(format!("{stem}.result"), answer).unwrap();
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            seen
+        });
+        (stop, t)
+    }
+
     #[test]
-    fn show_moves_into_the_gui_window_then_activates_and_touches_no_other_pane() {
+    fn show_activates_the_chat_where_it_is_and_has_the_gui_switch_to_its_workspace() {
         let f = fx(true);
         let r = launch_reporting(&f, "cb-55555555").unwrap();
-        // the user's pane 162 in window 3 has the GUI's focus.
+        let requests = f.mux.dir.parent().unwrap().join("wez-requests");
+        // the user's pane 162 in window 3 (workspace default) has the GUI's focus.
         f.cli.panes.lock().unwrap().push(Pane { pane_id: 162, window_id: 3, workspace: "default".into(), ..Default::default() });
         *f.cli.clients.lock().unwrap() = r#"[{"pid": 1234, "workspace": "default", "focused_pane_id": 162},
             {"pid": 7, "workspace": "default", "focused_pane_id": 162, "idle_time": {"secs": 1, "nanos": 0}}]"#.into();
+        // No hook to ask: refused after the activation, nothing moved.
+        f.cli.calls.lock().unwrap().clear();
+        assert!(f.mux.show(r.pane, r.generation()).unwrap_err().contains("another WezTerm workspace"));
+        f.mux.set_gui_requests(requests.clone());
+        let (stop, hook) = gui_hook(requests.clone(), r#"{"ok":true,"switched":true}"#);
         f.cli.calls.lock().unwrap().clear();
         f.mux.show(r.pane, r.generation()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let seen = hook.join().unwrap();
+        assert_eq!(seen.len(), 1, "one switch request");
+        let req: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
+        assert_eq!(req, serde_json::json!({"v": 1, "kind": "workspace", "name": WORKSPACE}));
         let writes: Vec<Vec<String>> = f.cli.calls.lock().unwrap().iter().filter(|c| !c[2].starts_with("list")).cloned().collect();
-        assert_eq!(writes.len(), 2, "{writes:?}");
-        assert_eq!(writes[0][2..], ["move-pane-to-new-tab", "--pane-id", "500", "--window-id", "3"]);
-        assert_eq!(writes[1][2..], ["activate-pane", "--pane-id", "500"]);
-        // Already in the GUI's window: only activated.
-        f.cli.panes.lock().unwrap().iter_mut().find(|p| p.pane_id == 500).unwrap().window_id = 3;
+        assert_eq!(writes.iter().map(|c| c[2..].to_vec()).collect::<Vec<_>>(),
+                   vec![vec!["activate-pane", "--pane-id", "500"]; 2], "activated (again after the switch), never moved");
+        // The GUI already shows its workspace: only activated, the hook not asked.
+        *f.cli.clients.lock().unwrap() = r#"[{"pid": 7, "workspace": "Phone Chats", "focused_pane_id": 500}]"#.into();
         f.cli.calls.lock().unwrap().clear();
         f.mux.show(r.pane, r.generation()).unwrap();
         let writes: Vec<String> = verbs(&f.cli).into_iter().filter(|v| !v.starts_with("list")).collect();
         assert_eq!(writes, ["activate-pane"]);
+        assert!(requests.read_dir().unwrap().next().is_none(), "no request left");
+        // The hook refuses: its reason comes back.
+        *f.cli.clients.lock().unwrap() = r#"[{"pid": 7, "workspace": "default", "focused_pane_id": 162}]"#.into();
+        let (stop, hook) = gui_hook(requests.clone(), r#"{"ok":false,"error":"no such workspace"}"#);
+        let err = f.mux.show(r.pane, r.generation()).unwrap_err();
+        stop.store(true, Ordering::SeqCst);
+        hook.join().unwrap();
+        assert_eq!(err, "WezTerm: no such workspace");
         // A gone pane: nothing but reads.
         f.cli.calls.lock().unwrap().clear();
         assert!(f.mux.show(999, r.generation()).is_err());
         assert!(verbs(&f.cli).iter().all(|v| v.starts_with("list")));
+    }
+
+    #[test]
+    fn a_second_chat_is_a_new_tab_in_the_workspace_window_and_iko_keeps_his_tab() {
+        let f = fx(true);
+        let first = launch_reporting(&f, "cb-77777777").unwrap();
+        let spawns: Vec<Vec<String>> = f.cli.calls.lock().unwrap().iter().filter(|c| c[2] == "spawn").cloned().collect();
+        assert!(spawns[0].windows(3).any(|w| w == ["--new-window", "--workspace", WORKSPACE]), "first: a new window {:?}", spawns[0]);
+        // the user is looking at the Phone Chats window (pane 500 focused).
+        *f.cli.clients.lock().unwrap() = r#"[{"pid": 7, "workspace": "Phone Chats", "focused_pane_id": 500}]"#.into();
+        f.cli.calls.lock().unwrap().clear();
+        let second = launch_reporting_pane(&f, "cb-88888888", Some(501)).unwrap();
+        assert_eq!((first.pane, second.pane), (500, 501));
+        let calls: Vec<Vec<String>> = f.cli.calls.lock().unwrap().iter().filter(|c| !c[2].starts_with("list")).cloned().collect();
+        assert_eq!(calls[0][2..5], ["spawn", "--window-id", "90"], "a tab in window 90: {:?}", calls[0]);
+        assert!(!calls[0].contains(&"--new-window".to_string()));
+        assert_eq!(calls[1][2..], ["activate-pane", "--pane-id", "500"], "his tab back in front");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        // the user is elsewhere: the spawn touches nothing else.
+        *f.cli.clients.lock().unwrap() = r#"[{"pid": 7, "workspace": "default", "focused_pane_id": 162}]"#.into();
+        f.cli.calls.lock().unwrap().clear();
+        launch_reporting_pane(&f, "cb-99999999", Some(502)).unwrap();
+        let writes: Vec<String> = verbs(&f.cli).into_iter().filter(|v| !v.starts_with("list")).collect();
+        assert_eq!(writes, ["spawn"]);
     }
 
     /// Live (run explicitly): one pane in the test workspace through the REAL argv path, with

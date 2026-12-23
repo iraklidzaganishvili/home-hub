@@ -1,4 +1,4 @@
-//! Read-only browsing of the PC's user folders and fixed drives.
+//! Read-only browsing of the PC's user folders and fixed drives (Windows; Linux: `browse/unix.rs`).
 //!
 //! Every request path is checked textually, canonicalized (resolving junctions and
 //! symlinks) and must then lie inside one of the current roots and outside the agent's
@@ -7,7 +7,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, Metadata},
-    io::{Seek, SeekFrom},
+    io::{BufReader, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, UNIX_EPOCH},
@@ -30,6 +30,13 @@ use tokio_util::io::ReaderStream;
 
 use crate::files::{Error, error, file_error};
 
+#[cfg(not(windows))]
+mod unix;
+#[cfg(not(windows))]
+use unix::platform_roots;
+#[cfg(not(windows))]
+pub use unix::disk_space;
+
 const MAX_PATH_LEN: usize = 4096;
 const MAX_LIST: usize = 5000;
 const SEARCH_DEFAULT_LIMIT: usize = 100;
@@ -40,8 +47,13 @@ const SEARCH_MAX_VISITED: usize = 200_000;
 const SEARCH_DEADLINE: Duration = Duration::from_secs(4);
 const THUMB_DEFAULT: u32 = 256;
 const THUMB_MAX_SOURCE: u64 = 64 * 1024 * 1024;
+/// The largest decoded picture. A small file can unfold to gigabytes, and running out of memory ends
+/// the agent with every chat in it.
+const THUMB_MAX_DECODED: u64 = 256 * 1024 * 1024;
 const THUMB_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const THUMB_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "bmp"];
+/// Longer than a search or a large thumbnail takes.
+const REQUEST_LIMIT: Duration = Duration::from_secs(15);
 const UPLOAD_PREFIX: &str = ".hub-upload-";
 
 #[derive(Clone)]
@@ -55,7 +67,7 @@ struct Inner {
     deny_prefixes: Vec<(PathBuf, String)>,
     fixed_roots: Option<Vec<Candidate>>,
     thumbs: Mutex<ThumbCache>,
-    thumb_slot: Semaphore,
+    thumb_slot: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -157,17 +169,12 @@ fn attrs(_path: &Path, metadata: &Metadata) -> Attrs {
 
 #[cfg(not(windows))]
 fn attrs(path: &Path, metadata: &Metadata) -> Attrs {
-    let reparse = metadata.is_symlink();
-    let dir = if reparse {
-        fs::metadata(path).is_ok_and(|target| target.is_dir())
-    } else {
-        metadata.is_dir()
-    };
     Attrs {
-        dir,
-        // Dotfiles stand in for the Windows hidden attribute so the rules stay testable.
+        // A symlink's target is not touched here (it may be on a dead network mount): see `entry`.
+        dir: metadata.is_dir(),
+        // Dotfiles are what the hidden attribute is on Windows.
         hidden: path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')),
-        reparse,
+        reparse: metadata.is_symlink(),
         offline: false,
     }
 }
@@ -201,7 +208,7 @@ fn check_raw(raw: &str) -> Result<&Path, Error> {
             return Err(bad_path());
         }
     }
-    if raw.split(['/', '\\']).any(|segment| segment == ".." || reserved_device(segment)) {
+    if raw.split(['/', '\\']).any(|segment| segment == ".." || (cfg!(windows) && reserved_device(segment))) {
         return Err(bad_path());
     }
     let path = Path::new(raw);
@@ -406,18 +413,19 @@ impl ThumbCache {
     }
 }
 
-fn render_thumbnail(path: &Path, edge: u32) -> Result<Vec<u8>, Error> {
+fn render_thumbnail(file: File, edge: u32) -> Result<Vec<u8>, Error> {
     let undecodable = || error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "image could not be decoded");
-    let mut reader = ImageReader::open(path)
-        .map_err(file_error)?
-        .with_guessed_format()
-        .map_err(file_error)?;
+    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format().map_err(file_error)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(THUMB_MAX_DECODED);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|_| undecodable())?;
+    // `max_alloc` covers what the decoder itself needs, not the picture it fills.
+    if decoder.total_bytes() > THUMB_MAX_DECODED {
+        return Err(image_too_large());
+    }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder)
         .map_err(|_| undecodable())?
@@ -441,6 +449,10 @@ fn render_thumbnail(path: &Path, edge: u32) -> Result<Vec<u8>, Error> {
     rgb.write_with_encoder(JpegEncoder::new_with_quality(&mut out, 75))
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "thumbnail failed"))?;
     Ok(out)
+}
+
+fn image_too_large() -> Error {
+    error(StatusCode::PAYLOAD_TOO_LARGE, "image too large for a thumbnail")
 }
 
 #[cfg(windows)]
@@ -497,19 +509,6 @@ fn platform_roots(phone_drop: &Path) -> Vec<Candidate> {
     roots
 }
 
-#[cfg(not(windows))]
-fn platform_roots(phone_drop: &Path) -> Vec<Candidate> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for name in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"] {
-            roots.push(Candidate { name: name.into(), path: home.join(name), kind: "folder" });
-        }
-    }
-    roots.push(Candidate { name: "PhoneDrop".into(), path: phone_drop.to_owned(), kind: "folder" });
-    roots.push(Candidate { name: "Root".into(), path: "/".into(), kind: "drive" });
-    roots
-}
-
 #[cfg(windows)]
 fn disk_space(path: &Path) -> (Option<u64>, Option<u64>) {
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -523,9 +522,31 @@ fn disk_space(path: &Path) -> (Option<u64>, Option<u64>) {
     if ok { (Some(free), Some(total)) } else { (None, None) }
 }
 
+/// `path` without links, junctions and `..`.
+#[cfg(windows)]
+fn real_path(path: &Path) -> Result<PathBuf, Error> {
+    fs::canonicalize(path).map_err(file_error)
+}
+
 #[cfg(not(windows))]
-fn disk_space(_path: &Path) -> (Option<u64>, Option<u64>) {
-    (None, None)
+fn real_path(path: &Path) -> Result<PathBuf, Error> {
+    unix::real_path(path, unix::MOUNT_WAIT)
+}
+
+/// A folder item's own metadata (links not followed), None when it can't be had.
+#[cfg(windows)]
+fn item_metadata(item: &fs::DirEntry) -> Option<Metadata> {
+    item.metadata().ok()
+}
+
+/// As on Windows; a network mount that does not answer is left out.
+#[cfg(not(windows))]
+fn item_metadata(item: &fs::DirEntry, mounts: &unix::Mounts) -> Option<Metadata> {
+    let path = item.path();
+    if mounts.is_point(&path) && !unix::answers(&path, unix::ROOT_WAIT) {
+        return None;
+    }
+    item.metadata().ok()
 }
 
 impl Browser {
@@ -555,6 +576,7 @@ impl Browser {
     ) -> Self {
         let canonical = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
         let deny = deny.into_iter().map(canonical).collect();
+        let phone_drop = canonical(phone_drop);
         let deny_prefixes = deny_prefixes
             .into_iter()
             .map(|(parent, prefix)| (canonical(parent), prefix.to_lowercase()))
@@ -565,18 +587,32 @@ impl Browser {
             deny_prefixes,
             fixed_roots,
             thumbs: Mutex::new(ThumbCache::default()),
-            thumb_slot: Semaphore::new(1),
+            thumb_slot: Arc::new(Semaphore::new(1)),
         }))
     }
 
-    fn roots(&self) -> Vec<Root> {
+    /// The roots that exist now. `within`: only those that can hold that real path matter, so a
+    /// network drive it is not on is not asked.
+    fn roots(&self, within: Option<&Path>) -> Vec<Root> {
+        #[cfg(windows)]
+        let _ = within;
+        #[cfg(not(windows))]
+        let mounts = unix::Mounts::read();
         let candidates = match &self.0.fixed_roots {
             Some(roots) => roots.clone(),
             None => platform_roots(&self.0.phone_drop),
         };
         let mut roots: Vec<Root> = Vec::new();
         for Candidate { name, path, kind } in candidates {
-            let Ok(path) = fs::canonicalize(&path) else { continue };
+            #[cfg(not(windows))]
+            if within.is_some_and(|within| mounts.apart(&path, within)) {
+                continue;
+            }
+            #[cfg(windows)]
+            let real = real_path(&path);
+            #[cfg(not(windows))]
+            let real = unix::real_path(&path, unix::ROOT_WAIT);
+            let Ok(path) = real else { continue };
             if !fs::metadata(&path).is_ok_and(|m| m.is_dir())
                 || self.denied(&path)
                 || roots.iter().any(|root| root.path == path)
@@ -589,7 +625,13 @@ impl Browser {
     }
 
     fn denied(&self, path: &Path) -> bool {
-        self.0.deny.iter().any(|deny| path.starts_with(deny))
+        #[cfg(not(windows))]
+        if unix::refused(path) {
+            return true;
+        }
+        // The Linux agent keeps PhoneDrop in its own folder: that one folder of it is shared.
+        let shared = |deny: &Path| self.0.phone_drop.starts_with(deny) && path.starts_with(&self.0.phone_drop);
+        self.0.deny.iter().any(|deny| path.starts_with(deny) && !shared(deny))
             || self.0.deny_prefixes.iter().any(|(parent, prefix)| {
                 path.strip_prefix(parent).ok().and_then(|rest| rest.components().next()).is_some_and(|first| {
                     first.as_os_str().to_string_lossy().to_lowercase().starts_with(prefix.as_str())
@@ -600,11 +642,39 @@ impl Browser {
     /// Canonical path inside a root, plus the roots it was checked against.
     fn resolve(&self, raw: &str) -> Result<(PathBuf, Vec<Root>), Error> {
         let path = check_raw(raw)?;
-        let canonical = fs::canonicalize(path).map_err(file_error)?;
-        let roots = self.roots();
+        let canonical = real_path(path)?;
+        let roots = self.roots(Some(&canonical));
+        self.check(&canonical, &roots)?;
+        Ok((canonical, roots))
+    }
+
+    /// Open the real path of a file that [`Self::resolve`] allowed, for reading. On Linux the rules are
+    /// applied again to what was opened: a folder on the way may have been swapped for a link since.
+    #[cfg_attr(windows, allow(unused_variables))]
+    fn open(&self, path: &Path, roots: &[Root]) -> Result<(File, Metadata), Error> {
+        #[cfg(windows)]
+        let file = File::open(path).map_err(file_error)?;
+        #[cfg(not(windows))]
+        let file = {
+            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+            // NONBLOCK: opening a pipe never waits (it is then refused as "not a file").
+            let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).map_err(file_error)?;
+            let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(file_error)?;
+            self.check(&opened, roots)?;
+            file
+        };
+        let metadata = file.metadata().map_err(file_error)?;
+        if !metadata.is_file() {
+            return Err(error(StatusCode::BAD_REQUEST, "not a file"));
+        }
+        Ok((file, metadata))
+    }
+
+    /// Whether a real path may be served: inside a root, not denied, nothing hidden on the way.
+    fn check(&self, canonical: &Path, roots: &[Root]) -> Result<(), Error> {
         let forbidden = || error(StatusCode::FORBIDDEN, "outside the shared folders");
-        let Some(root) = innermost(&canonical, &roots) else { return Err(forbidden()) };
-        if self.denied(&canonical) {
+        let Some(root) = innermost(canonical, roots) else { return Err(forbidden()) };
+        if self.denied(canonical) {
             return Err(forbidden());
         }
         // Hidden/system folders and files are refused on direct requests too, matching
@@ -618,15 +688,30 @@ impl Browser {
                 return Err(forbidden());
             }
         }
-        Ok((canonical, roots))
+        Ok(())
     }
 
-    fn entry(&self, dir: &Path, name: String, metadata: &Metadata) -> Option<Entry> {
+    #[cfg_attr(windows, allow(unused_variables))]
+    fn entry(&self, dir: &Path, name: String, metadata: &Metadata, roots: &[Root]) -> Option<Entry> {
         let path = dir.join(&name);
-        let attrs = attrs(&path, metadata);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut attrs = attrs(&path, metadata);
         if attrs.hidden || name.starts_with(UPLOAD_PREFIX) || self.denied(&path) {
             return None;
         }
+        // Linux: a link is shown as what it points to, and only if opening it would be allowed.
+        #[cfg(not(windows))]
+        let target;
+        #[cfg(not(windows))]
+        let metadata = if attrs.reparse {
+            let real = real_path(&path).ok()?;
+            self.check(&real, roots).ok()?;
+            target = fs::metadata(&real).ok()?;
+            attrs.dir = target.is_dir();
+            &target
+        } else {
+            metadata
+        };
         Some(Entry {
             kind: kind(&name, attrs.dir),
             thumb: !attrs.dir && !attrs.offline && thumbable(&name) && metadata.len() <= THUMB_MAX_SOURCE,
@@ -639,7 +724,7 @@ impl Browser {
     }
 
     fn root_infos(&self) -> Vec<RootInfo> {
-        self.roots()
+        self.roots(None)
             .into_iter()
             .map(|root| {
                 let (free, total) = if root.kind == "drive" { disk_space(&root.path) } else { (None, None) };
@@ -655,11 +740,16 @@ impl Browser {
         }
         let mut entries = Vec::new();
         let mut truncated = false;
+        #[cfg(not(windows))]
+        let mounts = unix::Mounts::read();
         for item in fs::read_dir(&dir).map_err(file_error)? {
             let Ok(item) = item else { continue };
             let Ok(name) = item.file_name().into_string() else { continue };
-            let Ok(metadata) = item.metadata() else { continue };
-            let Some(entry) = self.entry(&dir, name, &metadata) else { continue };
+            #[cfg(windows)]
+            let metadata = item_metadata(&item);
+            #[cfg(not(windows))]
+            let metadata = item_metadata(&item, &mounts);
+            let Some(entry) = metadata.and_then(|metadata| self.entry(&dir, name, &metadata, &roots)) else { continue };
             if entries.len() >= MAX_LIST {
                 truncated = true;
                 break;
@@ -678,11 +768,13 @@ impl Browser {
         let needle = query.to_lowercase();
         let limit = limit.unwrap_or(SEARCH_DEFAULT_LIMIT).clamp(1, SEARCH_MAX_LIMIT);
         let max_depth = depth.unwrap_or(SEARCH_DEFAULT_DEPTH).min(SEARCH_MAX_DEPTH);
-        let (start, _) = self.resolve(raw)?;
+        let (start, roots) = self.resolve(raw)?;
         if !fs::metadata(&start).map_err(file_error)?.is_dir() {
             return Err(error(StatusCode::BAD_REQUEST, "not a folder"));
         }
         let deadline = Instant::now() + SEARCH_DEADLINE;
+        #[cfg(not(windows))]
+        let mounts = unix::Mounts::read();
         let mut queue = VecDeque::from([(start, 0usize)]);
         let (mut entries, mut visited, mut truncated) = (Vec::new(), 0usize, false);
         'walk: while let Some((dir, level)) = queue.pop_front() {
@@ -696,14 +788,23 @@ impl Browser {
                 }
                 let Ok(item) = item else { continue };
                 let Ok(name) = item.file_name().into_string() else { continue };
-                let Ok(metadata) = item.metadata() else { continue };
+                let matches = name.to_lowercase().contains(&needle);
+                if !matches && !item.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                #[cfg(windows)]
+                let (metadata, passed_by) = (item_metadata(&item), false);
+                #[cfg(not(windows))]
+                let passed_by = unix::search_skips(&name) || mounts.is_point(&item.path());
+                #[cfg(not(windows))]
+                let metadata = if matches || !passed_by { item_metadata(&item, &mounts) } else { None };
+                let Some(metadata) = metadata else { continue };
                 let path = dir.join(&name);
                 let attrs = attrs(&path, &metadata);
-                let matches = name.to_lowercase().contains(&needle);
                 // Junctions and symlinks are never followed (no loops); cloud placeholder
                 // folders (OneDrive) are, and only enumerating them never hydrates files.
-                let descend = attrs.dir && !attrs.reparse && !attrs.hidden && level < max_depth;
-                if matches && let Some(entry) = self.entry(&dir, name, &metadata) {
+                let descend = attrs.dir && !attrs.reparse && !attrs.hidden && !passed_by && level < max_depth;
+                if matches && let Some(entry) = self.entry(&dir, name, &metadata, &roots) {
                     entries.push(entry);
                     if entries.len() >= limit {
                         truncated = true;
@@ -743,9 +844,30 @@ fn crumbs(path: &Path, roots: &[Root]) -> Vec<Crumb> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(work)
-        .await
+    let work = tokio::task::spawn_blocking(work);
+    // A network mount can die between its answer and the read: the thread stays behind, the reply doesn't.
+    #[cfg(not(windows))]
+    let work = async {
+        match tokio::time::timeout(REQUEST_LIMIT, work).await {
+            Ok(done) => done,
+            Err(_) => Ok(Err(error(StatusCode::GATEWAY_TIMEOUT, "this folder is not answering"))),
+        }
+    };
+    work.await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "file operation failed"))?
+}
+
+/// The five read-only routes, for an agent whose router state is not a [`Browser`] (the Linux PC).
+#[cfg(not(windows))]
+pub fn router<S: Clone + Send + Sync + 'static>(browser: Browser) -> axum::Router<S> {
+    use axum::routing::get;
+    axum::Router::new()
+        .route("/api/browse/roots", get(roots))
+        .route("/api/browse/list", get(list))
+        .route("/api/browse/search", get(search))
+        .route("/api/browse/file", get(download))
+        .route("/api/browse/thumb", get(thumbnail))
+        .with_state(browser)
 }
 
 pub async fn roots(State(browser): State<Browser>) -> Result<Json<Vec<RootInfo>>, Error> {
@@ -775,12 +897,13 @@ pub async fn download(
 ) -> Result<Response, Error> {
     let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok()).map(str::to_owned);
     let (file, size, name, range) = blocking(move || {
-        let (path, _) = browser.resolve(&path)?;
+        let (path, roots) = browser.resolve(&path)?;
+        // Before opening: a folder can't be opened as a file on Windows.
         if !fs::metadata(&path).map_err(file_error)?.is_file() {
             return Err(error(StatusCode::BAD_REQUEST, "not a file"));
         }
-        let mut file = File::open(&path).map_err(file_error)?;
-        let size = file.metadata().map_err(file_error)?.len();
+        let (mut file, metadata) = browser.open(&path, &roots)?;
+        let size = metadata.len();
         let range = parse_range(range.as_deref(), size);
         if let RangeRequest::Partial(start, _) = range {
             file.seek(SeekFrom::Start(start)).map_err(file_error)?;
@@ -826,39 +949,43 @@ pub async fn thumbnail(
 ) -> Result<Response, Error> {
     let edge = s.unwrap_or(THUMB_DEFAULT).clamp(64, 512);
     let lookup = browser.clone();
-    let key = blocking(move || {
-        let (path, _) = lookup.resolve(&path)?;
+    let (key, file) = blocking(move || {
+        let (path, roots) = lookup.resolve(&path)?;
         let metadata = fs::metadata(&path).map_err(file_error)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !metadata.is_file() || !thumbable(&name) || attrs(&path, &metadata).offline {
             return Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "no thumbnail for this file"));
         }
+        let (file, metadata) = lookup.open(&path, &roots)?;
         if metadata.len() > THUMB_MAX_SOURCE {
-            return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "image too large for a thumbnail"));
+            return Err(image_too_large());
         }
-        Ok(ThumbKey { size: metadata.len(), mtime: mtime_ms(&metadata), edge, path })
+        Ok((ThumbKey { size: metadata.len(), mtime: mtime_ms(&metadata), edge, path }, file))
     })
     .await?;
     let cached = || browser.0.thumbs.lock().ok().and_then(|cache| cache.get(&key));
     let bytes = match cached() {
         Some(bytes) => bytes,
         None => {
-            // One decode at a time keeps the CPU cost bounded while a grid scrolls.
-            let _permit = browser
-                .0
-                .thumb_slot
-                .acquire()
-                .await
-                .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "busy"))?;
+            // One decode at a time bounds CPU and memory while a grid scrolls. The decode itself holds
+            // the permit: it runs on when its request is given up.
+            let turn = browser.0.thumb_slot.clone().acquire_owned();
+            let Ok(Ok(permit)) = tokio::time::timeout(REQUEST_LIMIT, turn).await else {
+                return Err(error(StatusCode::SERVICE_UNAVAILABLE, "busy"));
+            };
             match cached() {
                 Some(bytes) => bytes,
                 None => {
-                    let path = key.path.clone();
-                    let bytes = Arc::new(blocking(move || render_thumbnail(&path, edge)).await?);
-                    if let Ok(mut cache) = browser.0.thumbs.lock() {
-                        cache.insert(key.clone(), bytes.clone());
-                    }
-                    bytes
+                    let browser = browser.clone();
+                    blocking(move || {
+                        let _permit = permit;
+                        let bytes = Arc::new(render_thumbnail(file, edge)?);
+                        if let Ok(mut cache) = browser.0.thumbs.lock() {
+                            cache.insert(key, bytes.clone());
+                        }
+                        Ok(bytes)
+                    })
+                    .await?
                 }
             }
         }
@@ -876,6 +1003,11 @@ pub async fn thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In the build folder, not in `/tmp`: that is never served on Linux.
+    fn tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap()
+    }
 
     fn browser(root: &Path, deny: Vec<PathBuf>) -> Browser {
         let roots = vec![Candidate { name: "Root".into(), path: root.to_owned(), kind: "folder" }];
@@ -908,7 +1040,7 @@ mod tests {
 
     #[test]
     fn resolves_only_inside_roots_and_outside_deny_list() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         let secret = base.path().join("secret");
         let runtime = shared.join("runtime");
@@ -929,9 +1061,10 @@ mod tests {
         assert!(listing.entries.iter().all(|entry| entry.name != "runtime"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_reserved_device_names() {
-        let prefix = if cfg!(windows) { r"C:\x" } else { "/x" };
+        let prefix = r"C:\x";
         for name in ["NUL", "con", "Aux.txt", "COM1", "lpt9.log", "nul ", "CONOUT$", "COM\u{b9}"] {
             let raw = format!("{prefix}/{name}");
             assert!(check_raw(&raw).is_err(), "{raw:?}");
@@ -944,7 +1077,7 @@ mod tests {
 
     #[test]
     fn refuses_hidden_paths_on_direct_requests() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         let hidden = shared.join(hidden_dir(&shared));
         fs::create_dir_all(&hidden).unwrap();
@@ -959,8 +1092,9 @@ mod tests {
         assert!(browser.list(&display(&hidden)).is_err());
         assert!(browser.resolve(&display(&shared.join("plain.txt"))).is_ok());
         // The root itself may carry hidden/system attributes (drive roots do).
+        fs::write(hidden.join("plain.txt"), b"x").unwrap();
         let inside = super::tests::browser(&hidden, Vec::new());
-        assert!(inside.resolve(&display(&hidden.join("id_ed25519"))).is_ok());
+        assert!(inside.resolve(&display(&hidden.join("plain.txt"))).is_ok());
     }
 
     /// A folder the platform treats as hidden: a dotfile, plus the attribute on Windows.
@@ -982,20 +1116,20 @@ mod tests {
 
     #[test]
     fn deny_prefixes_cover_every_matching_sibling() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         let local = shared.join("Local");
         for name in ["home-hub", "home-hub-dev", "HOME-HUB-helper", "other"] {
             fs::create_dir_all(local.join(name)).unwrap();
-            fs::write(local.join(name).join("pipe.key"), b"x").unwrap();
+            fs::write(local.join(name).join("pipe.txt"), b"x").unwrap();
         }
         let roots = vec![Candidate { name: "Root".into(), path: shared.clone(), kind: "folder" }];
         let browser = Browser::build(shared.join("PhoneDrop"), Vec::new(), vec![(local.clone(), "home-hub".into())], Some(roots));
         for name in ["home-hub", "home-hub-dev", "HOME-HUB-helper"] {
-            let err = browser.resolve(&display(&local.join(name).join("pipe.key"))).unwrap_err();
+            let err = browser.resolve(&display(&local.join(name).join("pipe.txt"))).unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "{name}");
         }
-        assert!(browser.resolve(&display(&local.join("other").join("pipe.key"))).is_ok());
+        assert!(browser.resolve(&display(&local.join("other").join("pipe.txt"))).is_ok());
         let names: Vec<_> = browser.list(&display(&local)).unwrap().entries.into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["other"]);
         let found = browser.search(&display(&shared), "pipe", None, None).unwrap();
@@ -1005,7 +1139,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlink_escape_is_rejected_and_loops_do_not_hang_search() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         let secret = base.path().join("secret");
         fs::create_dir_all(shared.join("a/b")).unwrap();
@@ -1014,15 +1148,51 @@ mod tests {
         fs::write(shared.join("a/b/needle.txt"), b"x").unwrap();
         std::os::unix::fs::symlink(&secret, shared.join("escape")).unwrap();
         std::os::unix::fs::symlink(&shared, shared.join("a/loop")).unwrap();
+        fs::create_dir_all(shared.join(".ssh")).unwrap();
+        fs::write(shared.join(".ssh/config"), b"x").unwrap();
+        std::os::unix::fs::symlink(shared.join(".ssh"), shared.join("sshlink")).unwrap();
+        std::os::unix::fs::symlink("../.ssh/config", shared.join("a/conf.txt")).unwrap();
         let browser = browser(&shared, Vec::new());
         let escaped = browser.resolve(&display(&shared.join("escape/key.txt"))).unwrap_err();
         assert_eq!(escaped.0, StatusCode::FORBIDDEN);
+        // A link into a hidden folder inside the root is refused and not shown either.
+        for link in ["sshlink", "sshlink/config", "a/conf.txt"] {
+            assert_eq!(browser.resolve(&display(&shared.join(link))).unwrap_err().0, StatusCode::FORBIDDEN, "{link}");
+        }
+        let names: Vec<_> = browser.list(&display(&shared)).unwrap().entries.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["a"]);
         let found = browser.search(&display(&shared), "NEEDLE", None, None).unwrap();
         assert_eq!(found.entries.len(), 1);
         assert!(!found.truncated);
         assert!(found.entries[0].path.ends_with("needle.txt"));
         let keyless = browser.search(&display(&shared), "key", None, None).unwrap();
         assert!(keyless.entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_after_the_check_is_not_served() {
+        let base = tempdir();
+        let (shared, secret) = (base.path().join("shared"), base.path().join("secret"));
+        fs::create_dir_all(shared.join("a")).unwrap();
+        fs::create_dir_all(shared.join(".ssh")).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        for dir in [shared.join("a"), shared.join(".ssh"), secret.clone()] {
+            fs::write(dir.join("x.txt"), b"x").unwrap();
+        }
+        let browser = browser(&shared, Vec::new());
+        let (path, roots) = browser.resolve(&display(&shared.join("a/x.txt"))).unwrap();
+        assert_eq!(browser.open(&path, &roots).unwrap().1.len(), 1);
+        fs::rename(shared.join("a"), shared.join("was-a")).unwrap();
+        for target in [&secret, &shared.join(".ssh")] {
+            std::os::unix::fs::symlink(target, shared.join("a")).unwrap();
+            assert_eq!(browser.open(&path, &roots).unwrap_err().0, StatusCode::FORBIDDEN, "{target:?}");
+            fs::remove_file(shared.join("a")).unwrap();
+        }
+        // A pipe in its place neither hangs nor is served.
+        fs::create_dir(shared.join("a")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        assert_eq!(browser.open(&path, &roots).unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[cfg(windows)]
@@ -1038,7 +1208,7 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         };
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         let secret = base.path().join("secret");
         fs::create_dir_all(shared.join("a")).unwrap();
@@ -1061,7 +1231,7 @@ mod tests {
 
     #[test]
     fn lists_folders_first_with_kinds_and_crumbs() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         fs::create_dir_all(shared.join("Zeta")).unwrap();
         fs::write(shared.join("alpha.JPG"), b"x").unwrap();
@@ -1086,7 +1256,7 @@ mod tests {
 
     #[test]
     fn search_respects_limits_and_depth() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let shared = base.path().join("shared");
         let deep = shared.join("1/2/3");
         fs::create_dir_all(&deep).unwrap();
@@ -1133,17 +1303,23 @@ mod tests {
 
     #[test]
     fn renders_small_jpeg_thumbnails_and_caches_them() {
-        let base = tempfile::tempdir().unwrap();
+        let base = tempdir();
         let source = base.path().join("big.png");
         let image = image::RgbaImage::from_fn(1200, 600, |x, _| image::Rgba([(x % 256) as u8, 40, 200, 128]));
         image.save(&source).unwrap();
-        let bytes = render_thumbnail(&source, 256).unwrap();
+        let render = |path: &Path| render_thumbnail(File::open(path).unwrap(), 256);
+        let bytes = render(&source).unwrap();
         assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (256, 128));
         fs::write(base.path().join("fake.png"), b"not an image").unwrap();
-        let err = render_thumbnail(&base.path().join("fake.png"), 256).unwrap_err();
+        let err = render(&base.path().join("fake.png")).unwrap_err();
         assert_eq!(err.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        // 54 bytes that unfold to 16384 x 16384 x 3.
+        let mut bomb = b"BM\x36\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\0\x40\0\0\0\x40\0\0\x01\0\x18\0".to_vec();
+        bomb.resize(54, 0);
+        fs::write(base.path().join("bomb.bmp"), bomb).unwrap();
+        assert_eq!(render(&base.path().join("bomb.bmp")).unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
 
         let mut cache = ThumbCache::default();
         let key = |n: u64| ThumbKey { path: PathBuf::from("x"), size: n, mtime: 0, edge: 256 };

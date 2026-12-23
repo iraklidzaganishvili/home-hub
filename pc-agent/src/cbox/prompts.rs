@@ -222,6 +222,17 @@ fn numbered_run(block: &[String]) -> Vec<(usize, u32, String, bool)> {
     Vec::new()
 }
 
+/// A folded group in a numbered menu (`▸   More models`, `▾` once open): (label, selected).
+fn fold_row(line: &str) -> Option<(String, bool)> {
+    let s = line.trim();
+    let (selected, s) = match s.strip_prefix('❯').or_else(|| s.strip_prefix('>')) {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, s),
+    };
+    let name = s.strip_prefix('▸').or_else(|| s.strip_prefix('▾'))?.trim();
+    (!name.is_empty()).then(|| (format!("{} {name}", &s[..'▸'.len_utf8()]), selected))
+}
+
 /// The options around the `❯` cursor that share its label column: (index, label, selected).
 fn unnumbered(block: &[String]) -> Vec<(usize, String, bool)> {
     let low = if block.len() > OPTION_WINDOW { block.len() - OPTION_WINDOW } else { 0 };
@@ -260,7 +271,7 @@ fn title_above(block: &[String], first: usize) -> String {
 }
 
 fn unknown(lines: Vec<String>) -> Prompt {
-    Prompt { kind: "unknown".into(), title: String::new(), lines, options: Vec::new(), body: Vec::new(), clipped: false }
+    Prompt { kind: "unknown".into(), title: String::new(), lines, options: Vec::new(), body: Vec::new(), clipped: false, session_only: false }
 }
 
 fn last_n(v: &[String], n: usize) -> Vec<String> {
@@ -320,7 +331,7 @@ pub fn screen_lines(pane: &str) -> Vec<String> {
 /// clipped, first row of the box).
 fn dialog_body(raw: &[String], ridx: usize) -> (Vec<String>, bool, usize) {
     let rules = full_rules(raw);
-    let top = rules.iter().rev().copied().find(|i| *i < ridx);
+    let top = (0..ridx).rev().find(|i| rules.contains(i) || eighth_rule(&raw[*i]));
     let (start, clipped) = match top {
         Some(t) => (t + 1, false),
         None => (0, true),
@@ -341,6 +352,13 @@ fn dialog_body(raw: &[String], ridx: usize) -> (Vec<String>, bool, usize) {
         body.pop();
     }
     (body, clipped, top.unwrap_or(0))
+}
+
+/// The top edge Claude Code draws over a menu since about 2.1.350 (`/model`): a row of nothing but
+/// `▔` from column 0. A dialog's own text is indented, so it is never one.
+fn eighth_rule(line: &str) -> bool {
+    let l = line.trim_end();
+    l.chars().count() >= 20 && l.chars().all(|c| c == '▔')
 }
 
 /// A solid box border (`─━═`); the dashed rules inside a dialog (`╌┄┈-`) are not borders.
@@ -620,9 +638,23 @@ fn parse_rows(raw_rows: &[String], force: bool) -> Option<(Prompt, String)> {
     let text = in_box.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
     let (options, mut title): (Vec<PromptOption>, String) = if !run.is_empty() {
         let title = title_above(block, run[0].0);
-        let options = run
+        let from = run[0].0;
+        // (row, number, label, selected); a fold row has no number: it is reached with the arrows.
+        let mut rows: Vec<(usize, Option<u32>, String, bool)> = run.into_iter().map(|(i, n, l, s)| (i, Some(n), l, s)).collect();
+        rows.extend((from..block.len()).filter_map(|i| fold_row(&block[i]).map(|(l, s)| (i, None, l, s))));
+        rows.sort_by_key(|r| r.0);
+        let cursor_at = rows.iter().position(|r| r.3).unwrap_or(0);
+        let options = rows
             .into_iter()
-            .map(|(_, n, label, selected)| PromptOption { key: n.to_string(), label, keys: vec![n.to_string()], selected })
+            .enumerate()
+            .map(|(pos, (_, n, label, selected))| match n {
+                Some(n) => PromptOption { key: n.to_string(), label, keys: vec![n.to_string()], selected },
+                None => {
+                    let mut keys: Vec<String> = vec![if pos > cursor_at { "Down" } else { "Up" }.into(); pos.abs_diff(cursor_at)];
+                    keys.push("Enter".into());
+                    PromptOption { key: "Enter".into(), label, keys, selected }
+                }
+            })
             .collect();
         (options, title)
     } else {
@@ -683,7 +715,8 @@ fn parse_rows(raw_rows: &[String], force: bool) -> Option<(Prompt, String)> {
     }
     let shown: Vec<String> = body.iter().take(BODY_MAX).map(|l| l.chars().take(400).collect()).collect();
     let cut = body.len() > BODY_MAX || body.iter().any(|l| l.chars().count() > 400);
-    let (p, id) = ident(Prompt { kind: kind.into(), title, lines, options, body: Vec::new(), clipped: clipped || cut }, body);
+    let session_only = kind == "menu" && title == "Select model" && body.iter().any(|l| l.contains("default for new sessions"));
+    let (p, id) = ident(Prompt { kind: kind.into(), title, lines, options, body: Vec::new(), clipped: clipped || cut, session_only }, body);
     Some((Prompt { body: shown, ..p }, id))
 }
 

@@ -3,6 +3,8 @@ package com.ikohub.claude
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ikohub.HubConfig
+import com.ikohub.plainError
+import com.ikohub.ui.UndoQueue
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -85,6 +87,10 @@ internal data class ClaudeBoxUi(
      * `no_prompt` / `bad_option`). The card says "Prompt changed" only while it shows that revision.
      */
     val promptNotes: Map<String, Long> = emptyMap(),
+    /** 1.10.1: the last `/cbox/usage` reply (null = none yet, or an older pc-agent without the route). */
+    val usage: CBoxUsage? = null,
+    /** The usage reply's `now` minus the phone's clock (s): its clocks tick locally from absolute PC times. */
+    val usageSkew: Double = 0.0,
 ) {
     /** [st] from the PC (stream, list, snapshot): a card's error line goes once its wait ends, never onto the next card. */
     fun withStore(st: CBoxStore): ClaudeBoxUi = copy(store = st,
@@ -168,6 +174,9 @@ internal class ClaudeBoxModel(
     val slash = CBoxSlashStore({ id, fresh -> service.commands(id, fresh) },
         { id -> sessionAction(id) { service.keys(id, listOf("Escape")) } }, scope, now) { msg -> _ui.update { it.copy(error = msg) } }
 
+    /** R2: a tool row's "Show full output", fetched lazily per (chat, tool id) and kept for the screen's life. */
+    val toolOutputs = CBoxToolOutputs({ id, toolId -> service.tool(id, toolId) }, scope)
+
     /**
      * 1.9.3 (the user: a new chat was "way too slow"): a create the PC just accepted proves it answers, so a stream waiting
      * out its backoff (up to 15 s) reconnects at once instead of leaving the new chat on "starting".
@@ -176,6 +185,7 @@ internal class ClaudeBoxModel(
 
     /** Runs while the screen is visible: follow the event stream (with backoff on drops) and sync on each connect. */
     fun start() {
+        if (usagePoll?.isActive != true) usagePoll = scope.launch { pollUsage() }
         if (stream?.isActive == true) return
         stream = scope.launch {
             var backoff = 1_000L
@@ -199,8 +209,13 @@ internal class ClaudeBoxModel(
                                 return@collect
                             }
                             var refetch = false
-                            _ui.update { ui -> ui.store.apply(item, now()).let { refetch = it.refetch; ui.withStore(it.store) } }
+                            var moved = false
+                            _ui.update { ui ->
+                                moved = usageMoved(ui.store, item.event)
+                                ui.store.apply(item, now()).let { refetch = it.refetch; ui.withStore(it.store) }
+                            }
                             if (refetch) launch { sync(full = false) }
+                            if (moved) usageSoon()
                         }
                         poller?.cancel()
                     }
@@ -217,7 +232,51 @@ internal class ClaudeBoxModel(
     }
 
     /** Leaving the screen also drops a pending toast, so it can't show late on return. */
-    fun stop() { stream?.cancel(); stream = null; _ui.update { if (it.notice != null) it.copy(notice = null) else it } }
+    fun stop() {
+        stream?.cancel(); stream = null
+        usagePoll?.cancel(); usagePoll = null
+        _ui.update { if (it.notice != null) it.copy(notice = null) else it }
+    }
+
+    private var usagePoll: Job? = null
+
+    /**
+     * 1.10.1: `/cbox/usage` now and every [USAGE_EVERY] ms while the screen is visible ([start] / [stop]). A 404 (older
+     * pc-agent) hides the feature and ends the poll until the next start; a network error keeps the last reply (the
+     * card says how old its reading is) and tries again next round.
+     */
+    private suspend fun pollUsage() {
+        while (refreshUsage()) delay(USAGE_EVERY)
+    }
+
+    private var usageSoonJob: Job? = null
+
+    /**
+     * 1.11.2 (the user: a /clear didn't update "context left"): the PC's status line writes a chat's new numbers within ~2 s
+     * of a change ([usageMoved]), so they are read [USAGE_SOON_MS] later instead of at the next 20 s poll. Only while
+     * the poll runs (the screen is visible); a newer change restarts the wait.
+     */
+    private fun usageSoon() {
+        if (usagePoll?.isActive != true) return
+        usageSoonJob?.cancel()
+        usageSoonJob = scope.launch { delay(USAGE_SOON_MS); refreshUsage() }
+    }
+
+    /** One usage fetch; false = stop polling (404, or a service that doesn't speak it). */
+    internal suspend fun refreshUsage(): Boolean = try {
+        val u = service.usage()
+        val local = now()
+        _ui.update { it.copy(usage = u, usageSkew = if (u.now > 0) u.now - local else it.usageSkew) }
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: CBoxHttpException) {
+        if (e.code == 404) { _ui.update { if (it.usage != null) it.copy(usage = null) else it }; false } else true
+    } catch (_: java.io.IOException) {
+        true
+    } catch (_: Exception) {
+        false
+    }
 
     /** Full resync: every cached tab is invalidated, the list and the open tab are refetched. */
     suspend fun refresh() = sync(full = true)
@@ -265,7 +324,7 @@ internal class ClaudeBoxModel(
             throw e
         } catch (e: Exception) {
             if (!_ui.value.loaded) throw e
-            _ui.update { it.copy(error = e.message ?: "Couldn't refresh from the PC.") }
+            _ui.update { it.copy(error = plainError(e, "Couldn't refresh from the PC.")) }
         }
     }
 
@@ -392,7 +451,7 @@ internal class ClaudeBoxModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _ui.update { it.copy(error = e.message ?: "Something went wrong.") }
+                _ui.update { it.copy(error = plainError(e, "Something went wrong.")) }
             } finally {
                 _ui.update {
                     val left = (it.sending[id] ?: 1) - 1
@@ -410,7 +469,7 @@ internal class ClaudeBoxModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _ui.update { it.copy(error = e.message ?: "Something went wrong.") }
+            _ui.update { it.copy(error = plainError(e, "Something went wrong.")) }
         } finally {
             if (busyId != null) _ui.update { it.copy(busy = it.busy - busyId) }
         }
@@ -477,7 +536,7 @@ internal class ClaudeBoxModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val why = e.message ?: "Not sent."
+            val why = plainError(e, "Not sent.")
             val st = _ui.value.store
             val echoed = st.messages(id).any { it.isLocal && it.clientId == clientId }
             _ui.update { it.copy(store = it.store.failEcho(id, clientId, why)) }
@@ -502,7 +561,7 @@ internal class ClaudeBoxModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _ui.update { it.copy(store = it.store.failEcho(id, clientId, e.message ?: "Not sent.")) }
+                _ui.update { it.copy(store = it.store.failEcho(id, clientId, plainError(e, "Not sent."))) }
                 if (!m.isLocal) throw e
             } finally {
                 _ui.update { it.copy(retrying = it.retrying - clientId) }
@@ -654,7 +713,7 @@ internal class ClaudeBoxModel(
             }
         } catch (e: CBoxHttpException) {
             if (e.error == "close_failed" || e.error == "kill_failed") {
-                val why = e.message ?: "Couldn't stop Claude on the PC."
+                val why = plainError(e, "Couldn't stop Claude on the PC.")
                 _ui.update { ui -> ui.store.closeFailed(id, why)?.let { ui.copy(store = ui.store.finishAction(t, it, null, now())) } ?: ui }
             }
             throw e
@@ -683,13 +742,15 @@ internal class ClaudeBoxModel(
      * session the PC still lists unarchived is archived here (reference app does the same), then "Session ended" and [onEnded]
      * (only on success: a refused End leaves the tab as it was, raw screen included).
      */
-    fun endSession(id: String, onEnded: () -> Unit = {}): Job = once(CBoxTab.Claude(id).key) { stopTaps.merge(id, 1, Int::plus); act(id) {
+    fun endSession(id: String, wasOpen: Boolean? = null, onEnded: () -> Unit = {}): Job = once(CBoxTab.Claude(id).key) { stopTaps.merge(id, 1, Int::plus); act(id) {
         val key = CBoxTab.Claude(id).key
-        val wasOpen = _ui.value.current?.key == key
+        // [wasOpen] from [endWithUndo]: the tab was hidden (and its neighbour opened) when the user swiped, not now.
+        val wasOpen = wasOpen ?: (_ui.value.current?.key == key)
         hideTab(key)
         try {
             val s = sessionAction(id) { service.end(id) }
-            if (!s.isArchived) sessionAction(id) { service.patch(id, archived = true) }
+            // A PC chat isn't the box's to archive: its tab is closed and it just leaves the list.
+            if (!s.isArchived && !s.isComputer) sessionAction(id) { service.patch(id, archived = true) }
             _ui.update { it.copy(closing = it.closing - key, notice = ended()) }
             onEnded()
         } catch (e: CBoxHttpException) {
@@ -704,6 +765,29 @@ internal class ClaudeBoxModel(
     } }
 
     private fun ended() = notice("Session ended")
+
+    /** 12-03: End with no confirm, behind "Chat ended · Undo" instead ([endWithUndo]). */
+    val undo = UndoQueue(scope)
+
+    /**
+     * The swipe's and the menus' End (the user 12-03: one gesture, no "End this chat?"): the tab goes at once (its neighbour
+     * opens if it was the open one) and "Chat ended · Undo" shows; the PC's End ([endSession]) runs only when the undo
+     * window passes or the screen / app is left. Undo brings the tab back as it was and sends nothing. A refused End
+     * brings it back with the error line, as before.
+     */
+    fun endWithUndo(id: String, onEnded: () -> Unit = {}) {
+        val key = CBoxTab.Claude(id).key
+        if (key in _ui.value.closing) return // already going (a second swipe in the same frame)
+        val wasOpen = _ui.value.current?.key == key
+        // Read before the tab hides: what the End will cut short (a reply in progress, queued messages).
+        val store = _ui.value.store
+        val message = chatEndedMessage(store.sessions[id]?.let(::cboxPhase) ?: CBoxPhase.Idle, queuedCount(store.messages(id)))
+        hideTab(key)
+        undo.offer(message, restore = { restoreTab(key, reselect = wasOpen) }) {
+            endSession(id, wasOpen, onEnded).join()
+            true // endSession brings the tab back itself when the PC refuses
+        }
+    }
 
     /**
      * Runs [start] unless an action on tab [key] is already in flight (claimed synchronously, before any coroutine
@@ -729,7 +813,13 @@ internal class ClaudeBoxModel(
     private var createAttempt: Pair<List<String?>, String>? = null
 
     /** Starts Claude in [cwd]; [onCreated] runs once the PC accepted it (the sheet stays open on failure). */
-    fun create(cwd: String, model: String?, effort: String?, text: String?, onCreated: () -> Unit = {}) = act("new") {
+    /** [onFailed] (1.11.0): the start was refused or failed (the error line says why); [onCreated] gets the new chat's id. */
+    fun create(cwd: String, model: String?, effort: String?, text: String?, onFailed: () -> Unit = {},
+               onCreated: (String) -> Unit = {}) = act("new") {
+        try { createNow(cwd, model, effort, text, onCreated) } catch (e: Exception) { if (e !is CancellationException) onFailed(); throw e }
+    }
+
+    private suspend fun createNow(cwd: String, model: String?, effort: String?, text: String?, onCreated: (String) -> Unit) {
         val first = text?.trim()?.takeIf(String::isNotEmpty)
         if (first != null && first.toByteArray().size > MAX_BYTES) throw IllegalArgumentException("Message too long (64 KiB max).")
         // A retry of the same create (after an error or a lost reply) reuses its client_id, so the PC makes one tab
@@ -747,7 +837,7 @@ internal class ClaudeBoxModel(
             else ui.copy(store = ui.store.echo(first, s.id, now(), clientId))
         }
         _ui.update { it.copy(selected = CBoxTab.Claude(s.id).key) }
-        onCreated()
+        onCreated(s.id)
     }
 
     companion object {
@@ -760,6 +850,10 @@ internal class ClaudeBoxModel(
         const val NOTICE_TTL = 3.0
         /** Viewer health poll while connected (ms). */
         const val HEALTH_EVERY = 30_000L
+        /** Usage poll while the Claude tab is visible (ms). */
+        const val USAGE_EVERY = 20_000L
+        /** A chat's numbers changed on the PC ([usageMoved]): read them this long after (ms; its status line runs every 2 s). */
+        const val USAGE_SOON_MS = 2_500L
     }
 }
 
@@ -783,6 +877,18 @@ internal const val STOPPED_BEFORE_SEND = "Not sent: the session was stopped"
 
 /** Stopped, archived or on its way there: a queued send must not wake it. */
 internal val CBoxState.isStoppedOrGoing get() = this == CBoxState.Closing || this == CBoxState.Stopped || this == CBoxState.Archived
+
+/**
+ * [e] changes what the chat's status line reports (context left, cache, cost), so `/cbox/usage` is worth reading again
+ * soon: a new Claude session under the chat (`sid`: /clear, /resume), a turn that ended (its context grew), a slash
+ * command the user sent (/compact, /model …). [old] = the store before [e].
+ */
+internal fun usageMoved(old: CBoxStore, e: CBoxEvent?): Boolean = when (e) {
+    is CBoxEvent.Session -> old.sessions[e.session.id]?.let { it.sid != e.session.sid } == true
+    is CBoxEvent.Status -> old.sessions[e.sessionId]?.state == CBoxState.Working && e.state != CBoxState.Working
+    is CBoxEvent.Message -> e.message.isUser && e.message.text.trimStart().startsWith("/")
+    else -> false
+}
 
 /** The [ClaudeBoxUi.busy] key of an in-flight Stop on session [id]. */
 internal fun stopKey(id: String) = "stop:$id"

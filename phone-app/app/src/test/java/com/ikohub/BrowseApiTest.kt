@@ -82,24 +82,26 @@ class BrowseApiTest {
         val requested = """C:\Users\x\Desktop\Link"""
         val resolved = parseListing("""{"path":"D:\\Data","crumbs":[{"name":"Local disk (D:)","path":"D:\\"},
             {"name":"Data","path":"D:\\Data"}],"entries":[],"truncated":false}""")
-        assertEquals("""D:\Data""", resolved.path)
-        assertSame(resolved, listingFor(requested, requested to resolved))
-        assertNull(listingFor("""C:\Other""", requested to resolved))
-        assertNull(listingFor(null, requested to resolved))
-        assertNull(listingFor(requested, null))
+        val files = com.ikohub.files.MachineFiles(HubConfig("https://hub.example/", "http://100.64.0.20:8791", "t"), com.ikohub.files.FileMachine.Pc)
+        val browser = com.ikohub.files.FilesBrowser(files, com.ikohub.files.FilesLook())
+        browser.open(requested)
+        browser.folders[requested] = browser.folder(resolved.entries, resolved.crumbs, resolved.truncated)
+        assertEquals(listOf("Local disk (D:)", "Data"), browser.crumbs(requested).map { it.name })
+        browser.up()
+        assertEquals("""D:\""", browser.location)
     }
 
     @Test fun httpErrorsGetFriendlyMessages() {
         assertEquals("Access denied. Check the API token.", httpErrorMessage(401, """{"error":"unauthorized"}"""))
         assertEquals("That item isn't shared with the phone.",
             httpErrorMessage(403, """{"error":"outside the shared folders"}"""))
-        assertEquals("Windows denied access to this item.", httpErrorMessage(403, """{"error":"file access denied"}"""))
-        assertEquals("Windows denied access to this item.", httpErrorMessage(403, null))
+        assertEquals("Access to this item was denied.", httpErrorMessage(403, """{"error":"file access denied"}"""))
+        assertEquals("Access to this item was denied.", httpErrorMessage(403, null))
         assertEquals("The file is in use by another program.",
             httpErrorMessage(409, """{"error":"file is in use by another program"}"""))
         assertEquals("A stream is already connected.", httpErrorMessage(409, """{"error":"a stream is already connected"}"""))
         assertEquals("The PC is busy with another request.", httpErrorMessage(409, "<html>"))
         assertEquals("The PC refused the request: invalid path.", httpErrorMessage(400, """{"error":"invalid path"}"""))
-        assertEquals("Server returned HTTP 500.", httpErrorMessage(500, """{"error":"file operation failed"}"""))
+        assertEquals(SERVER_PROBLEM, httpErrorMessage(500, """{"error":"file operation failed"}"""))
     }
 }

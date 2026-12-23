@@ -177,6 +177,14 @@ pub enum Hook {
     /// `idle_prompt`: Claude waits for input. `confirmed`: the screen agrees (Claude's empty input
     /// box, no spinner) and nothing of ours is in flight.
     IdlePrompt { confirmed: bool },
+    /// Live event log (live.rs): a main-thread tool started (a missed prompt still means a turn).
+    ToolStart,
+    /// Live event log: Esc during a tool (`PostToolUseFailure` with `is_interrupt`): no Stop comes.
+    Interrupted,
+    /// Live event log: `PreCompact` (`/compact`, or auto-compaction inside a turn).
+    CompactStart,
+    /// Live event log: `PostCompact` (or `SessionStart` with source `compact`).
+    CompactEnd,
     /// Subagent hooks and anything else: no state change.
     Other,
 }
@@ -263,6 +271,9 @@ pub struct State {
     pub status_at: f64,
     /// The newest pid-file status applied.
     pub status: Option<Status>,
+    /// The live event log has a main-thread tool in flight (set by the caller before events): a
+    /// pid-file idle does not end the turn then.
+    pub hub_busy: bool,
 }
 
 impl State {
@@ -474,6 +485,33 @@ pub fn next(state: &State, event: &Event) -> (State, Vec<Effect>) {
                     turn_ended(&mut s, *at, &mut fx);
                 }
             }
+            Hook::ToolStart => {
+                if s.phase == Phase::Idle && !stale(*at, s.ended_at) {
+                    turn_started(&mut s, *at);
+                }
+            }
+            Hook::Interrupted => {
+                if !stale(*at, s.turn_at) {
+                    turn_ended(&mut s, *at, &mut fx);
+                }
+            }
+            Hook::CompactStart => {
+                // `/compact` from idle: busy until its end. Inside a turn the turn goes on.
+                if s.phase == Phase::Idle {
+                    s.phase = Phase::Working;
+                    s.cmd_busy = true;
+                    s.cmd_idle = 0;
+                }
+            }
+            Hook::CompactEnd => {
+                if s.phase == Phase::Working && s.cmd_busy {
+                    s.cmd_busy = false;
+                    s.cmd_idle = 0;
+                    s.phase = Phase::Idle;
+                    fx.push(Effect::ClearActivity);
+                    fx.push(Effect::Kick);
+                }
+            }
             Hook::Other => {}
         },
         Event::Transcript { rec, at } => match rec {
@@ -522,7 +560,8 @@ pub fn next(state: &State, event: &Event) -> (State, Vec<Effect>) {
                 (Phase::Idle, Status::Busy) if t + SKEW >= s.ended_at => {
                     turn_started(&mut s, Some(t));
                 }
-                (Phase::Working, Status::Idle) if s.turn_at > 0.0 && t > s.turn_at && !s.cmd_busy => {
+                // F4: after a restart the turn's start is unknown (0): a fresh idle still ends it.
+                (Phase::Working, Status::Idle) if (s.turn_at == 0.0 || t > s.turn_at) && !s.cmd_busy && !s.hub_busy => {
                     turn_ended(&mut s, Some(t), &mut fx);
                 }
                 (Phase::Idle | Phase::Working | Phase::Waiting, Status::Waiting) => {
@@ -584,5 +623,55 @@ mod tests {
         let (s, fx) = next(&s, &Event::Transcript { rec: Rec::TurnEnd, at: Some(12.0) });
         assert_eq!(s.phase, Phase::Idle);
         assert!(fx.contains(&Effect::Kick));
+    }
+
+    fn hook(h: Hook, t: f64) -> Event {
+        Event::Hook { hook: h, at: Some(t) }
+    }
+
+    fn pid(status: Status, t: f64) -> Event {
+        Event::StatusFile { status, at: Some(t), card: None }
+    }
+
+    // F4: after a restart the machine starts with turn_at = 0 from a stale `working`; the pid file's
+    // idle must end it (it used to need turn_at > 0), unless the live log has a tool in flight.
+    #[test]
+    fn a_restart_mid_turn_is_ended_by_a_pid_file_idle() {
+        let s = at(Phase::Working);
+        assert_eq!(s.turn_at, 0.0);
+        let (n, fx) = next(&s, &pid(Status::Idle, 50.0));
+        assert_eq!(n.phase, Phase::Idle);
+        assert!(fx.contains(&Effect::Kick));
+        let busy = State { hub_busy: true, ..at(Phase::Working) };
+        assert_eq!(next(&busy, &pid(Status::Idle, 50.0)).0.phase, Phase::Working);
+        // Seeded from the live log: an idle older than the turn is the previous one's.
+        let seeded = State { turn_at: 60.0, ..at(Phase::Working) };
+        assert_eq!(next(&seeded, &pid(Status::Idle, 50.0)).0.phase, Phase::Working);
+    }
+
+    #[test]
+    fn live_log_edges_move_the_machine() {
+        // A missed prompt: the first tool still means a turn.
+        let (s, _) = next(&at(Phase::Idle), &hook(Hook::ToolStart, 10.0));
+        assert_eq!((s.phase, s.turn_at), (Phase::Working, 10.0));
+        // A tool row older than the last turn end (async hooks race) changes nothing.
+        let ended = State { ended_at: 20.0, ..at(Phase::Idle) };
+        assert_eq!(next(&ended, &hook(Hook::ToolStart, 10.0)).0.phase, Phase::Idle);
+        // Esc during a tool: idle with no Stop.
+        let (s, fx) = next(&s, &hook(Hook::Interrupted, 15.0));
+        assert_eq!(s.phase, Phase::Idle);
+        assert!(fx.contains(&Effect::Kick));
+        // `/compact` from idle is busy until its end.
+        let (s, _) = next(&s, &hook(Hook::CompactStart, 20.0));
+        assert_eq!((s.phase, s.cmd_busy), (Phase::Working, true));
+        assert_eq!(next(&s, &pid(Status::Idle, 25.0)).0.phase, Phase::Working, "cmd_busy holds");
+        let (s, fx) = next(&s, &hook(Hook::CompactEnd, 30.0));
+        assert_eq!((s.phase, s.cmd_busy), (Phase::Idle, false));
+        assert!(fx.contains(&Effect::ClearActivity));
+        // Auto-compaction inside a turn: the turn goes on after it.
+        let (s, _) = next(&at(Phase::Idle), &hook(Hook::PromptSubmit, 40.0));
+        let (s, _) = next(&s, &hook(Hook::CompactStart, 41.0));
+        let (s, _) = next(&s, &hook(Hook::CompactEnd, 42.0));
+        assert_eq!(s.phase, Phase::Working);
     }
 }

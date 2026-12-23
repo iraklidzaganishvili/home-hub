@@ -1,7 +1,18 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Agenda reminders fire on time from the phone's own alarm, also after a restart. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 12-07 on-device dictation (LocalWhisper): the composer mic records itself instead of Google's recognizer. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Claude box mic (Android 11+ package visibility): the system speech recognizer, via RecognizerIntent. -->
     <queries>
@@ -19,7 +30,43 @@
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security"
         android:theme="@style/AppTheme">
+        <service android:name=".notify.LiveAlertsService"
+            android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled live delivery of alerts over a private network without a push provider" />
+        </service>
+        <service android:name=".claude.ClaudeWatchService"
+            android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="While a Claude chat on the user's own PC works, follow it over a private network to notify when it finishes or asks something, without a push provider" />
+        </service>
         <receiver android:name=".InstallResultReceiver" android:exported="false" />
+        <receiver android:name=".agenda.AgendaReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+        <!-- The agenda on the home screen. -->
+        <receiver android:name=".agenda.AgendaWidget" android:exported="false"
+            android:label="@string/agenda_widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/agenda_widget" />
+        </receiver>
+        <!-- 1.10.2: Claude weekly usage on the home screen. -->
+        <receiver android:name=".claude.ClaudeUsageWidget" android:exported="false"
+            android:label="Claude weekly usage">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/claude_usage_widget" />
+        </receiver>
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -35,6 +82,25 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+        </activity>
+        <!-- 1.11.0: the digital assistant entry (side key long-press) + the icon's "Talk to Claude" shortcut. -->
+        <activity
+            android:name=".AssistActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:label="@string/talk_to_claude"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.ikohub.claude.VOICE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
         <!-- Claude box image viewer → Share: copies under cacheDir/cbox-share only (CBoxImages.kt). -->
         <provider
@@ -46,5 +112,7 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/cbox_share_paths" />
         </provider>
+        <!-- LocalWhisper: the Snapdragon NPU's FastRPC driver (a vendor public library; apps must ask for it). -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
     </application>
 </manifest>

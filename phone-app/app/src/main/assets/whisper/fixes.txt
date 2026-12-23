@@ -1,0 +1,15 @@
+# Words whisper mishears, replaced after it transcribes (Vocab.applyFixes).
+# `wrong => right` per line, whole words, any case.
+quad => Claude
+Claud => Claude
+clod => Claude
+clot sections => Claude sessions
+clot sessions => Claude sessions
+claw tokens => Claude tokens
+N8N => n8n
+any N => n8n
+Parkit => Parakeet
+all dogs updated => all docs updated
+all blocks updated => all docs updated
+object docs => update docs
+super shift WSD => super shift WASD

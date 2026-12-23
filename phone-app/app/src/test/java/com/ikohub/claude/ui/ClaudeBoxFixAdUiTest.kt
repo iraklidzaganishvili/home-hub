@@ -73,8 +73,8 @@ class ClaudeBoxFixAdUiTest : CBoxUiTestBase() {
         sessionMenu("Raw screen")
         text("TERMINAL session:s1").assertExists()
         fake.failNext["end"] = httpError(500, "close_failed")
-        sessionMenu("End session")
-        click("End session")
+        sessionMenu("End chat")
+        sendWaitingEnd()
         text("Couldn't stop Claude on the PC. Try again.").assertIsDisplayed()
         text("TERMINAL session:s1").assertExists()
     }
@@ -90,7 +90,7 @@ class ClaudeBoxFixAdUiTest : CBoxUiTestBase() {
         rule.onNodeWithText("Start Claude").performScrollTo().performClick(); idle()
         text("Starting Claude…").assertExists()
         assertEquals("no Cancel in the new sheet (swipe down closes it)", 0, count("Cancel"))
-        rule.onAllNodes(hasText("New tab") and isHeading()).onFirst().performTouchInput { swipeDown(endY = bottom * 20) }; idle()
+        rule.onAllNodes(hasText("New chat") and isHeading()).onFirst().performTouchInput { swipeDown(endY = bottom * 20) }; idle()
         assertEquals(0, count("Starting Claude…"))
         gate.complete(Unit); idle()
         assertTrue(fake.calls.any { it.startsWith("create") })
@@ -116,9 +116,9 @@ class ClaudeBoxFixAdUiTest : CBoxUiTestBase() {
         add(session("s2", "two", created = 2.0), assistant("b1", 1, "yo"))
         rule.setContent { if (shown) h.Content() }
         h.connect(); idle()
-        sessionMenu("End session")
+        sessionMenu("End chat")
         rule.mainClock.autoAdvance = false
-        rule.onNodeWithText("End session").performClick()
+        rule.runOnIdle { h.model.undo.flush() }
         repeat(5) { rule.mainClock.advanceTimeBy(50); idle() }
         text("Session ended").assertIsDisplayed()
         rule.runOnUiThread { shown = false }
@@ -132,18 +132,21 @@ class ClaudeBoxFixAdUiTest : CBoxUiTestBase() {
         assertEquals(0, count("Session ended"))
     }
 
-    /** P3-5: the session going away under the End confirmation closes it (from a side effect, not composition). */
+    /** 12-03: leaving the tab inside the undo window sends the waiting End then (never lost), and only once. */
     @Test
-    fun theEndSheetClosesWhenItsSessionGoesAway() {
+    fun leavingTheTabSendsTheWaitingEndOnce() {
+        var shown by mutableStateOf(true)
         add(session("s1", "one"), assistant("a1", 1, "hi"))
         add(session("s2", "two", created = 2.0), assistant("b1", 1, "yo"))
-        launch()
-        sessionMenu("End session")
-        text("End this session?").assertIsDisplayed()
-        fake.sessions.remove("s1")
-        fake.history.remove("s1")
-        h.push(CBoxEvent.Reset, "r-1")
+        rule.setContent { if (shown) h.Content() }
+        h.connect(); idle()
+        sessionMenu("End chat")
+        assertEquals("nothing sent inside the window", 0, fake.calls.count { "archived=true" in it })
+        rule.runOnUiThread { shown = false }
         idle()
-        assertEquals(0, count("End this session?"))
+        assertEquals(1, fake.calls.count { "archived=true" in it })
+        rule.runOnIdle { h.model.undo.flush(); h.model.undo.undo() }
+        idle()
+        assertEquals(1, fake.calls.count { "archived=true" in it })
     }
 }

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 1.11.0: long-press the launcher icon → "Talk to Claude" (same path as the side key: AssistActivity). -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="talk_to_claude"
+        android:enabled="true"
+        android:icon="@drawable/ic_hub"
+        android:shortcutShortLabel="@string/talk_to_claude"
+        android:shortcutLongLabel="@string/talk_to_claude">
+        <intent
+            android:action="com.ikohub.claude.VOICE"
+            android:targetPackage="com.ikohub"
+            android:targetClass="com.ikohub.AssistActivity" />
+    </shortcut>
+</shortcuts>

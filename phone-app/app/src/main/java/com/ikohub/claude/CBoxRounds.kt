@@ -139,11 +139,11 @@ internal fun rememberCBoxDay(
 @Composable
 internal fun RoundBoundary(created: Double, day: CBoxDay) {
     val label = remember(created, day) { roundTimeLabel(created, day) }
-    Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 10.dp).testTag(CBOX_ROUND_BOUNDARY),
+    Row(Modifier.fillMaxWidth().padding(top = CBoxSpace.s, bottom = CBoxSpace.m).testTag(CBOX_ROUND_BOUNDARY),
         verticalAlignment = Alignment.CenterVertically) {
         HorizontalDivider(Modifier.weight(1f), color = TermColors.rule)
         if (label != null) {
-            Text(label, style = Term.tiny, color = TermColors.faint, maxLines = 1, modifier = Modifier.padding(horizontal = 10.dp))
+            Text(label, style = Term.label, color = TermColors.dim, maxLines = 1, modifier = Modifier.padding(horizontal = 10.dp))
             HorizontalDivider(Modifier.weight(1f), color = TermColors.rule)
         }
     }

@@ -40,6 +40,20 @@ class CBoxSheetsTest {
     }
 
     @Test
+    fun theOpusVersionsAreOfferedNewestFirstAndAnOlderPickIsForOneChat() {
+        assertEquals(listOf("5.6", "5.5"), opusVersions("", emptyList()))
+        assertEquals(listOf("" to "Default", "opus" to "Opus 5.6", "claude-opus-5-5" to "Opus 5.5", "sonnet" to "Sonnet", "haiku" to "Haiku"),
+            newSheetModels(opusVersions("", listOf("Opus 5.6", null, "Sonnet 5.6"))))
+        // A new version shows up by itself once a chat runs on it, and stays known.
+        val seen = opusVersions("5.6,5.5", listOf("Opus 5.10", "Opus 5.7"))
+        assertEquals(listOf("5.10", "5.7", "5.6", "5.5"), seen)
+        assertEquals(listOf("Opus 5.10", "Opus 5.7", "Opus 5.6"), newSheetModels(seen).filter { "opus" in it.first }.map { it.second })
+        assertEquals("junk in the saved list", listOf("5.6", "5.5"), opusVersions("x,,5", listOf("opus")))
+        assertEquals("the next chat starts on the newest", "", rememberedModel("claude-opus-5-5"))
+        assertEquals("sonnet", rememberedModel("sonnet"))
+    }
+
+    @Test
     fun aDefaultChatSendsNoModelOrEffort() {
         val body = org.json.JSONObject(CBoxJson.create("~", NEW_SHEET_DEFAULT_MODEL, createEffort(NEW_SHEET_DEFAULT_EFFORT), null))
         assertFalse("no --model for a Default chat", body.has("model"))
@@ -78,6 +92,29 @@ class CBoxSheetsTest {
         assertEquals("5 months ago", historyWhen(now - 152 * 86_400, now))
         assertEquals("last year", historyWhen(now - 400 * 86_400, now))
         assertEquals("3 years ago", historyWhen(now - 3 * 366 * 86_400, now))
+    }
+
+    /**
+     * the user 2026-12-03 "the time from last message is broken": a phone chat's `last_active` is its last *prompt*
+     * (pc-agent bumps it when a turn starts). Measured live: prompt 779 s ago, Claude's reply 459 s ago → the row
+     * read "12m" instead of "7m". The row's age follows the hook-driven `live` instead.
+     */
+    @Test
+    fun aRowsAgeIsClaudesLastMessageNotIkosLastPrompt() {
+        val now = 1_796_341_881.0
+        val answered = CBoxSession("p", created = now - 16_585, lastActive = now - 779, state = CBoxState.Idle,
+            live = CBoxLive(CBoxLive.Phase.Idle, since = now - 459, updatedAt = now - 459))
+        assertEquals("7m", sessionAge(answered.lastMessageAt, now))
+        // Working: its newest hook event (Claude's latest step), not the prompt that started a 10-minute turn.
+        val working = answered.copy(lastActive = now - 600, state = CBoxState.Working,
+            live = CBoxLive(CBoxLive.Phase.Working, since = now - 300, updatedAt = now - 4))
+        assertEquals("now", sessionAge(working.lastMessageAt, now))
+        // No hooks (older pc-agent, or a pid-file-only `live`): the wire's time, as before.
+        assertEquals(now - 779, answered.copy(live = null).lastMessageAt, 0.0)
+        assertEquals(now - 779, answered.copy(live = CBoxLive(CBoxLive.Phase.Idle, since = now - 5, source = "pidfile")).lastMessageAt, 0.0)
+        // A launch or an exit is no message; a `since` older than the wire's time never pulls it back.
+        assertEquals(now - 779, answered.copy(live = CBoxLive(CBoxLive.Phase.Stopped, since = now - 5)).lastMessageAt, 0.0)
+        assertEquals(now - 779, answered.copy(live = CBoxLive(CBoxLive.Phase.Idle, since = now - 9_000)).lastMessageAt, 0.0)
     }
 
     @Test

@@ -36,7 +36,7 @@ class ClaudeBoxComputerCardsUiTest : CBoxUiTestBase() {
         launch()
         text("Bash command").assertExists()
         text(READ_ONLY_CARD_NOTE).assertExists()
-        rule.onNodeWithContentDescription("1, Yes").performScrollTo().assertIsNotEnabled().performClick(); idle()
+        rule.onNodeWithContentDescription("1, Yes").assertIsNotEnabled().performClick(); idle()
         assertEquals(0, count("Raw screen"))
         assertTrue(choices().toString(), choices().isEmpty())
         assertTrue(h.terminals.isEmpty())
@@ -56,7 +56,7 @@ class ClaudeBoxComputerCardsUiTest : CBoxUiTestBase() {
         assertTrue(choices().toString(), choices().isEmpty())
         // Reading is still fine: Refresh reloads the snapshot.
         val snaps = fake.calls.count { it.startsWith("session pc-a") }
-        click("Refresh")
+        rule.onNodeWithContentDescription("Refresh").performScrollTo().performClick(); idle()
         assertTrue(fake.calls.count { it.startsWith("session pc-a") } > snaps)
     }
 
@@ -66,7 +66,7 @@ class ClaudeBoxComputerCardsUiTest : CBoxUiTestBase() {
         launch()
         assertEquals(0, count(READ_ONLY_CARD_NOTE))
         assertEquals("no Raw screen button on the card", 0, count("Raw screen"))
-        rule.onNodeWithContentDescription("1, Yes").performScrollTo().assertIsEnabled().performClick(); idle()
+        rule.onNodeWithContentDescription("1, Yes").assertIsEnabled().performClick(); idle()
         assertTrue(fake.calls.toString(), "choose pc-a 4 yes" in fake.calls)
         assertTrue(h.terminals.isEmpty())
     }
@@ -75,10 +75,11 @@ class ClaudeBoxComputerCardsUiTest : CBoxUiTestBase() {
     fun aPhoneCardStillOffersRawAndAComputerChatDoesntMentionIt() {
         add(session("s1", "one", CBoxState.Waiting).copy(prompt = permission(4)), user("u1", 1, "go"))
         launch()
-        text("Raw screen").assertExists()
+        text("Terminal ›").assertExists()
         assertEquals(0, count(READ_ONLY_CARD_NOTE))
         val phone = session("s2", "two")
-        assertTrue(chatEmptyDetail(phone).contains("Raw screen"))
+        // R1 1.5: no "⋮ → Raw screen" jargon in the empty chat, phone or PC.
+        assertFalse(chatEmptyDetail(phone).contains("Raw screen"))
         assertFalse(chatEmptyDetail(phone.copy(source = CBoxSource.Computer)).contains("Raw screen"))
     }
 }

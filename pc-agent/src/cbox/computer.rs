@@ -24,6 +24,13 @@
 //! tab never interleave. Interrupt = Esc only while the screen shows Claude working or a dialog;
 //! prompt answers = digit, or arrows + Enter checked on the screen; raw keys only from the live
 //! card (`card_rev`) with its dialog positively on a fresh read. Nothing else (no end/rename/show/raw).
+//!
+//! tmux mode (pc-arch, [`ComputerManager::set_tmux`], `linux.rs`): chats in any terminal are
+//! listed; a chat is bound to the tmux pane on its process chain (`Link::Tmux`), never by title; no
+//! pane is ever read (cards come from the hook events) and no WezTerm call is made. Keys go only
+//! through `tmuxpane::TmuxTransport`; text is never typed into a tmux pane (v1).
+
+mod linux;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -35,11 +42,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::discover::{self, Attach, ComputerSession, TitleCache};
-use super::inbox::{InboxLink, PostError};
+use super::inbox::{InboxLink, PostError, enqueue_recorded};
+use super::live::{self, Fallback, LiveHub, LiveView};
 use super::pidfile::{self, ProcTable};
 use super::registry::HookRecord;
 use super::prompts::{PcBox, Screen, classify, full_body, parse_dialog, pc_input_box, pc_working_row, screen_lines};
-use super::sessions::{ApiError, EventBus};
+use super::sessions::{ApiError, EventBus, attachment_in};
+use super::tmuxpane::{self, TmuxBind, TmuxTransport};
 use super::transcript::TranscriptReader;
 use super::wezpane::{
     self, Binding, BoxView, CliRunner, Delivered, Key, PaneRef, REFUSED_PREFIX, SockGen, Target, SendTiming, Submitted, Transport, TxError, Wez,
@@ -58,8 +67,8 @@ const STALE: Duration = Duration::from_secs(3);
 /// Pane lines read for a prompt card.
 const PROMPT_LINES: usize = 80;
 
-/// 409 code of what a computer session never allows (end, close, resume, rename, show on PC,
-/// attachments).
+/// 409 code of what a computer session never allows (end, close, resume, rename, show on PC, and
+/// attachments where [`ComputerManager::set_attach_dir`] was not called: Windows).
 pub const NOT_SUPPORTED: &str = "computer_not_supported";
 /// 409: the chat's PC tab could not be matched (`attach: read_only`): nothing can be sent.
 pub const READ_ONLY: &str = "computer_read_only";
@@ -187,6 +196,8 @@ struct Chat {
     prompt: Value,
     prompt_fp: String,
     prompt_rev: u64,
+    /// tmux mode: the pid file's `waitingFor` / `statusUpdatedAt` when card `prompt_fp` was built.
+    prompt_pid: linux::PidMark,
     epoch: u64,
     last_active: f64,
     /// What writes are bound to (None = no live hook record and not matched by a unique title:
@@ -194,6 +205,22 @@ struct Chat {
     binding: Option<Link>,
     /// 1.9.2 F4: the panes this chat was first bound to (kept while read-only too).
     pin: Option<Pin>,
+    /// Live state from Claude's hook events (None = the live engine is off).
+    live: Option<LiveView>,
+    /// [`LiveView::key`] last published.
+    live_key: String,
+    activity: Option<String>,
+    agents_running: usize,
+    model: Option<String>,
+    /// The fallback firing last logged (once per stretch of rows).
+    fb_logged: String,
+    /// stop-live: Esc went in from the phone. Claude then holds inbox posts (no enqueue record,
+    /// no row) until a prompt is typed in its box, so the next message is typed (once idle), not
+    /// posted. Cleared when a typed message is delivered (tmux mode: when a user record that is not
+    /// one of ours shows after `stop_floor`, the user typed on the PC).
+    phone_stop: bool,
+    /// The transcript's message count when `phone_stop` was set.
+    stop_floor: usize,
 }
 
 /// 1.9.2 F4: a chat's panes as first bound. A Claude process never moves to another pane, so
@@ -254,11 +281,19 @@ struct RecordBind {
     generation: SockGen,
 }
 
-/// What a chat's writes are bound to: its hook record (first) or its unique title (the fallback).
+/// What a chat's writes are bound to: its hook record (first) or its unique title (the fallback);
+/// in tmux mode only the tmux pane on its process chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Link {
     Title(Binding),
     Record(RecordBind),
+    Tmux(TmuxBind),
+}
+
+/// The pid file still names Claude `pid` with session `sid`, a live computer session (`host`: the
+/// terminal its chain must reach; None = any, tmux mode).
+fn pid_file_names(home: &Path, own: &HashSet<u32>, procs: &dyn ProcTable, host: Option<&str>, pid: u32, sid: &str) -> bool {
+    discover::candidates_in(&pidfile::read_all(home), own, procs, host).iter().any(|e| e.pid == Some(pid) && e.session_id.as_deref() == Some(sid))
 }
 
 impl Chat {
@@ -267,13 +302,28 @@ impl Chat {
         let created = self.info.started_at.map(|ms| ms as f64 / 1000.0).unwrap_or(self.last_active);
         json!({
             "id": self.info.id, "sid": self.info.session_id, "sids": [], "title": self.info.name,
-            "cwd": self.info.cwd, "model": null, "effort": null, "created": created,
+            "cwd": self.info.cwd, "model": self.model, "effort": null, "created": created,
             "last_active": self.last_active.max(created), "state": self.state, "window": false,
-            "agents_running": 0, "activity": null, "prompt": self.prompt, "transcript": null,
+            "agents_running": self.agents_running, "activity": self.activity, "prompt": self.prompt, "transcript": null,
             "close_error": null, "epoch": self.epoch, "handed_off": false, "viewer_available": false,
             "source": "computer", "attach": self.info.attach.as_str(),
+            // End chat closes its tmux pane (linux.rs `end_tmux`); no pane (or WezTerm) = not offered.
+            "can_end": matches!(self.binding, Some(Link::Tmux(_))) && self.state != "stopped",
+            "tab_color": self.info.tab_color,
+            "live": self.live.as_ref().map(LiveView::wire_json),
         })
     }
+}
+
+/// A question card from AskUserQuestion's hook row (`q`), for a waiting chat whose pane shows no
+/// dialog the screen parser knows. Returns (card, identity).
+fn question_card(q: &Value) -> Option<(Value, String)> {
+    let first = q.as_array()?.first()?;
+    let title = first["question"].as_str().filter(|t| !t.is_empty()).unwrap_or("Claude has a question");
+    let labels: Vec<&str> = first["options"].as_array()?.iter().filter_map(Value::as_str).collect();
+    let options: Vec<Value> = labels.iter().enumerate().map(|(i, l)| json!({"key": (i + 1).to_string(), "label": l})).collect();
+    let ident = format!("question\u{1e}{title}\u{1e}{}", labels.join("\u{1e}"));
+    Some((json!({"kind": "question", "title": title, "lines": [], "options": options}), ident))
 }
 
 #[derive(Default)]
@@ -330,6 +380,9 @@ impl Out {
 }
 
 /// Waits of the send side (tests shorten them).
+/// How long a cleanly posted message waits for its transcript record while Claude is still busy.
+const POSTED_TURN_CAP: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Clone, Debug)]
 pub struct PcTiming {
     pub send: SendTiming,
@@ -626,24 +679,6 @@ fn command_recorded(path: &Path, from: u64, text: &str) -> bool {
     })
 }
 
-/// WP-B: Claude took the inbox message `text` (AMENDMENTS #4): its transcript has a
-/// `queue-operation` "enqueue" record with exactly that content after byte `from`.
-fn enqueue_recorded(path: &Path, from: u64, text: &str) -> bool {
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
-    if f.seek(SeekFrom::Start(from)).is_err() {
-        return false;
-    }
-    let mut buf = Vec::new();
-    if f.take(8 << 20).read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    String::from_utf8_lossy(&buf)
-        .lines()
-        .filter(|l| l.contains("\"queue-operation\""))
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .any(|e| e["type"] == "queue-operation" && e["operation"] == "enqueue" && e["content"].as_str() == Some(text))
-}
-
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -660,6 +695,10 @@ fn unreachable_api() -> ApiError {
 fn refused_api(e: &str) -> ApiError {
     match refusal_code(e) {
         Some(TAB_CHANGED) | Some(wezpane::TAB_GONE) => api(409, TAB_CHANGED, "This chat's tab on the PC changed; wait a moment and try again"),
+        // tmux mode: the user is using the pane on the PC (§3.4).
+        Some(tmuxpane::PC_SCROLLING) => api(409, tmuxpane::PC_SCROLLING, "Someone is scrolling that pane on the PC; nothing was pressed"),
+        Some(tmuxpane::PC_SYNCHRONIZED) => api(409, tmuxpane::PC_SYNCHRONIZED, "That pane's window has synchronized panes on the PC; nothing was pressed"),
+        Some(tmuxpane::PC_INPUT_OFF) => api(409, tmuxpane::PC_INPUT_OFF, "That pane's input is off on the PC; nothing was pressed"),
         _ => unreachable_api(),
     }
 }
@@ -900,26 +939,48 @@ struct PasteProof {
 struct PcTransport<'a> {
     mgr: &'a ComputerManager,
     bound: Bound,
-    tx: WezPaneTransport,
+    tx: PaneTx,
     /// The pane's width when the target was chosen (a change = a refusal: the box reader uses it).
     cols: Option<usize>,
 }
 
+/// The pane a write goes into: a WezTerm tab, or (tmux mode) a tmux pane, whose transport sends
+/// Escape and digits only, each after a full re-check, and never types text or reads the screen.
+enum PaneTx {
+    Wez(WezPaneTransport),
+    Tmux(TmuxTransport),
+}
+
+impl PaneTx {
+    fn tx(&self) -> &dyn Transport {
+        match self {
+            PaneTx::Wez(t) => t,
+            PaneTx::Tmux(t) => t,
+        }
+    }
+    fn at(&self) -> &PaneRef {
+        match self {
+            PaneTx::Wez(t) => &t.target,
+            PaneTx::Tmux(t) => &t.target.at,
+        }
+    }
+}
+
 impl Transport for PcTransport<'_> {
     fn write_paste(&self, text: &str) -> Result<(), TxError> {
-        self.tx.write_paste(text)
+        self.tx.tx().write_paste(text)
     }
     fn write_keys(&self, keys: &[Key]) -> Result<(), TxError> {
-        self.tx.write_keys(keys)
+        self.tx.tx().write_keys(keys)
     }
     fn screen(&self, n: usize) -> Vec<String> {
-        self.tx.screen(n)
+        self.tx.tx().screen(n)
     }
     fn screen_styled(&self, n: usize) -> Vec<String> {
-        self.tx.screen_styled(n)
+        self.tx.tx().screen_styled(n)
     }
     fn verify(&self) -> Result<(), String> {
-        if self.mgr.check_bound(&self.bound)? != (Target { at: self.tx.target.clone(), cols: self.cols }) {
+        if self.mgr.check_bound(&self.bound)? != (Target { at: self.tx.at().clone(), cols: self.cols }) {
             return Err(refusal(TAB_CHANGED, "the chat's tab moved"));
         }
         Ok(())
@@ -949,6 +1010,18 @@ pub struct ComputerManager {
     inbox: std::sync::OnceLock<InboxLink>,
     /// agent.log (set once by the server; unset in tests = silent).
     log: std::sync::OnceLock<super::super::term::Logger>,
+    /// Live state from Claude's hook event logs (None = off: the pid-file rule alone, as before).
+    live: Mutex<Option<LiveHub>>,
+    /// When the event logs were last garbage-collected.
+    live_gc: Mutex<f64>,
+    /// tmux mode (pc-arch): set = chats bind to tmux panes; WezTerm is never called.
+    tmux: std::sync::OnceLock<Arc<tmuxpane::Tmux>>,
+    /// The tmux sockets a pass looks at (tests); None = every socket of `/tmp/tmux-<uid>`.
+    tmux_sockets: Mutex<Option<Vec<PathBuf>>>,
+    /// tmux mode: the kitty tab colours shown on the PC (unset = none).
+    tab_colors: std::sync::OnceLock<super::tabcolor::TabColors>,
+    /// Where the phone's attachments are (PhoneDrop); unset = files are refused.
+    attach_dir: std::sync::OnceLock<PathBuf>,
 }
 
 impl ComputerManager {
@@ -978,7 +1051,63 @@ impl ComputerManager {
             write_titles: Mutex::new(TitleCache::new()),
             inbox: std::sync::OnceLock::new(),
             log: std::sync::OnceLock::new(),
+            live: Mutex::new(None),
+            live_gc: Mutex::new(0.0),
+            tmux: std::sync::OnceLock::new(),
+            tmux_sockets: Mutex::new(None),
+            tab_colors: std::sync::OnceLock::new(),
+            attach_dir: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Take files sent with a message (`attachment_ids`) from `dir`, as phone chats do. Set once, at startup.
+    pub fn set_attach_dir(&self, dir: PathBuf) {
+        let _ = self.attach_dir.set(dir);
+    }
+
+    /// Take PC chats' state from Claude's hook event logs in `dir` (live.rs). Set once, at startup.
+    pub fn set_live(&self, dir: PathBuf) {
+        *lock(&self.live) = Some(LiveHub::new(dir));
+    }
+
+    /// The live view of one discovered chat; None = the live engine is off.
+    fn live_view(&self, info: &ComputerSession, interrupt_at: Option<f64>, usage: Option<(Option<String>, Value)>, now: f64) -> Option<LiveView> {
+        let mut hub = lock(&self.live);
+        let hub = hub.as_mut()?;
+        let fb = Fallback {
+            gone: false,
+            pid_status: info.status.clone(),
+            pid_at: info.status_updated_at.or(info.updated_at).map(|ms| ms as f64 / 1000.0),
+            waiting_for: info.waiting_for.clone(),
+            interrupt_at,
+            ctx: usage.as_ref().and_then(|(m, u)| live::ctx_from_usage(m.as_deref(), u)),
+            model: usage.and_then(|u| u.0),
+        };
+        Some(match hub.poll(&info.session_id, now) {
+            Some((l, _)) => l.view(&fb),
+            None => LiveView::from_pidfile(&fb),
+        })
+    }
+
+    /// Every 10 minutes: delete event logs of sessions not running for a week.
+    fn live_gc(&self, now: f64) {
+        {
+            let mut at = lock(&self.live_gc);
+            if now - *at < 600.0 {
+                return;
+            }
+            *at = now;
+        }
+        if lock(&self.live).is_none() {
+            return;
+        }
+        let table = self.procs.processes();
+        let by = pidfile::by_pid(&table);
+        let alive: HashSet<String> =
+            pidfile::read_all(&self.home).into_iter().filter(|e| pidfile::alive(e, &by, &*self.procs)).filter_map(|e| e.session_id).collect();
+        if let Some(hub) = lock(&self.live).as_mut() {
+            hub.gc(&alive, now);
+        }
     }
 
     /// Where PC-chat send outcomes are logged (agent.log). Set once, at startup.
@@ -1011,7 +1140,21 @@ impl ComputerManager {
         let (sid, pid) = lock(&self.inner).chats.get(id).map(|c| (c.info.session_id.clone(), c.info.pid))?;
         let r = self.record_of(link, &sid, pid)?;
         r.postable()?;
-        Some((link, r))
+        link.inbox.target_ok(&r).then_some((link, r))
+    }
+
+    /// stop-live: set or clear the chat's [`Chat::phone_stop`].
+    fn set_phone_stop(&self, id: &str, on: bool) {
+        if let Some(c) = lock(&self.inner).chats.get_mut(id) {
+            c.phone_stop = on;
+            if on {
+                c.stop_floor = lock(&c.reader).messages().len();
+            }
+        }
+    }
+
+    fn phone_stopped(&self, id: &str) -> bool {
+        lock(&self.inner).chats.get(id).is_some_and(|c| c.phone_stop)
     }
 
     /// Keep the ids of messages that may have been typed in `path` (small JSON; loaded now). A
@@ -1039,6 +1182,19 @@ impl ComputerManager {
     /// A client was seen within [`ACTIVE_FOR`].
     pub fn active(&self) -> bool {
         lock(&self.last_client).is_some_and(|t| t.elapsed() < self.active_for)
+    }
+
+    /// No pass for at least [`ACTIVE_FOR`] (discovery paused with no client, or none yet): the
+    /// cached rows may be that old.
+    pub fn paused(&self) -> bool {
+        lock(&self.last_tick).is_none_or(|t| t.elapsed() >= self.active_for)
+    }
+
+    /// Make the last pass `by` older (tests: a pause without waiting it out).
+    #[cfg(test)]
+    pub fn age_last_pass(&self, by: Duration) {
+        let mut t = lock(&self.last_tick);
+        *t = t.and_then(|t| t.checked_sub(by));
     }
 
     /// Discovery passes run so far (tests, diagnostics).
@@ -1091,17 +1247,29 @@ impl ComputerManager {
     fn pass(&self) {
         let capped = Capped { inner: &*self.cli, deadline: Instant::now() + PASS_BUDGET };
         let own = (self.own_pids)();
-        let listing = ListSocket { inner: &capped, seen: Mutex::new(None) };
-        let (found, titles) = {
-            let mut cache = lock(&self.titles);
-            let found = discover::discover(&self.home, &own, &*self.procs, &listing, &mut cache);
-            let titles: Vec<Option<String>> = found.iter().map(|cs| cache.get(&cs.transcript).title().map(|t| t.trim().to_owned())).collect();
-            (found, titles)
+        let tmux_mode = self.tmux.get().cloned();
+        // tmux mode: any terminal, bound by the process chain only (no title map, no hook-record
+        // WezTerm pane, no WezTerm call); `tmux_links[i]` = chat i's pane binding.
+        let (found, bindings, records, read_socket, tmux_links) = if let Some(t) = &tmux_mode {
+            let found = self.tmux_discover(t, &own);
+            let n = found.len();
+            let (found, links): (Vec<ComputerSession>, Vec<Option<TmuxBind>>) = found.into_iter().map(|f| (f.info, f.bind)).unzip();
+            (found, vec![None; n], vec![None; n], None, Some(links))
+        } else {
+            let listing = ListSocket { inner: &capped, seen: Mutex::new(None) };
+            let (found, titles) = {
+                let mut cache = lock(&self.titles);
+                let found = discover::discover(&self.home, &own, &*self.procs, &listing, &mut cache);
+                let titles: Vec<Option<String>> = found.iter().map(|cs| cache.get(&cs.transcript).title().map(|t| t.trim().to_owned())).collect();
+                (found, titles)
+            };
+            let listed = lock(&listing.seen).take();
+            let read_socket = listed.as_ref().map(|(socket, _)| socket.clone());
+            let bindings = self.bindings(&capped, &found, &titles, listed.as_ref());
+            let records = self.record_bindings(&capped, &found);
+            (found, bindings, records, read_socket, None)
         };
-        let listed = lock(&listing.seen).take();
-        let read_socket = listed.as_ref().map(|(socket, _)| socket.clone());
-        let bindings = self.bindings(&capped, &found, &titles, listed.as_ref());
-        let records = self.record_bindings(&capped, &found);
+        let mut tmux_links = tmux_links.map(Vec::into_iter);
         // A mux pane a live record names belongs to that record's chat: no other chat is bound to
         // it by its title.
         let claimed: HashSet<(PathBuf, u64)> = records.iter().flatten().map(|r| (r.socket.clone(), r.pane)).collect();
@@ -1123,6 +1291,9 @@ impl ComputerManager {
                 if let Some(mut chat) = inner.chats.remove(&id) {
                     chat.state = "stopped";
                     chat.prompt = Value::Null;
+                    chat.live = None;
+                    chat.activity = None;
+                    chat.agents_running = 0;
                     chat.epoch = next_epoch(chat.epoch, now);
                     self.publish_status(&chat);
                     self.bus.publish("session", json!({"session": chat.json()}));
@@ -1132,22 +1303,32 @@ impl ComputerManager {
                 let pinned = inner.chats.get(&cs.id).and_then(|c| c.pin.clone());
                 // WP-B: a live hook record binds first (the pane is the record's, whatever the
                 // titles say); the unique title is the fallback. The title pin is kept for later.
-                let (binding, pin) = match record {
-                    Some(r) => (Some(Link::Record(r)), pinned),
+                let (binding, pin) = match tmux_links.as_mut() {
+                    // tmux mode: `attach` is already set (a pane, or a postable record).
+                    Some(links) => (links.next().flatten().map(Link::Tmux), None),
                     None => {
-                        let binding = binding.filter(|b| !on_claimed(b));
-                        let (binding, pin) = Pin::apply(pinned, binding, (cs.pid, cs.started_at));
-                        (binding.map(Link::Title), pin)
+                        let (binding, pin) = match record {
+                            Some(r) => (Some(Link::Record(r)), pinned),
+                            None => {
+                                let binding = binding.filter(|b| !on_claimed(b));
+                                let (binding, pin) = Pin::apply(pinned, binding, (cs.pid, cs.started_at));
+                                (binding.map(Link::Title), pin)
+                            }
+                        };
+                        // matched by a guess (or not at all), or not its pinned pane: read only
+                        cs.attach = if binding.is_none() { Attach::ReadOnly } else { Attach::Ok };
+                        (binding, pin)
                     }
                 };
-                if binding.is_none() {
-                    cs.attach = Attach::ReadOnly; // matched by a guess (or not at all), or not its pinned pane: read only
-                } else {
-                    cs.attach = Attach::Ok;
-                }
                 match inner.chats.get_mut(&cs.id) {
                     Some(chat) => {
-                        if chat.info.name != cs.name || chat.info.attach != cs.attach || chat.info.cwd != cs.cwd {
+                        let tmux = |l: &Option<Link>| matches!(l, Some(Link::Tmux(_)));
+                        if chat.info.name != cs.name
+                            || chat.info.attach != cs.attach
+                            || chat.info.cwd != cs.cwd
+                            || chat.info.tab_color != cs.tab_color
+                            || tmux(&chat.binding) != tmux(&binding)
+                        {
                             session_changed.insert(cs.id.clone());
                         }
                         chat.info = cs.clone();
@@ -1174,10 +1355,19 @@ impl ComputerManager {
                                 prompt: Value::Null,
                                 prompt_fp: String::new(),
                                 prompt_rev: 0,
+                                prompt_pid: (None, None),
                                 epoch: next_epoch(0, now),
                                 last_active: started,
                                 binding,
                                 pin,
+                                live: None,
+                                live_key: String::new(),
+                                activity: None,
+                                agents_running: 0,
+                                model: None,
+                                fb_logged: String::new(),
+                                phone_stop: false,
+                                stop_floor: 0,
                             },
                         );
                     }
@@ -1186,10 +1376,14 @@ impl ComputerManager {
         }
         // 2. Transcripts (outside the list lock): new messages go out as `message` events (not on
         //    the first read of a chat: the phone fetches its snapshot).
-        let mut tails: Vec<(String, bool, f64)> = Vec::new();
+        // (id, last message streams, its created time, it was interrupted, model + usage of the
+        // newest assistant record)
+        type Tail = (String, bool, f64, bool, Option<(Option<String>, Value)>);
+        let mut tails: Vec<Tail> = Vec::new();
         for (id, reader, first) in &work {
-            let (working, created) = self.pull(id, reader, *first);
-            tails.push((id.clone(), working, created));
+            let (working, created, stopped) = self.pull(id, reader, *first);
+            let usage = lock(reader).last_usage.clone();
+            tails.push((id.clone(), working, created, stopped, usage));
         }
         // 3. State; the pane is read only for a waiting chat.
         // (info, the record-bound pane on the mux socket): a record-bound chat's card is read from
@@ -1198,7 +1392,7 @@ impl ComputerManager {
             let inner = lock(&self.inner);
             tails
                 .iter()
-                .filter_map(|(id, _, _)| {
+                .filter_map(|(id, ..)| {
                     inner.chats.get(id).map(|c| {
                         let own = match &c.binding {
                             Some(Link::Record(r)) => Some((r.socket.clone(), r.pane)),
@@ -1210,10 +1404,21 @@ impl ComputerManager {
                 .collect()
         };
         let mut wez: Option<Option<Wez>> = None;
-        let mut cards: Vec<(String, &'static str, Option<(Value, String)>, f64)> = Vec::new();
-        for ((id, working, created), (info, own)) in tails.into_iter().zip(infos) {
-            let state = state_of(info.status.as_deref(), info.waiting_for.as_deref(), working);
+        type Card = (String, &'static str, Option<(Value, String)>, f64, Option<LiveView>, linux::PidMark);
+        let mut cards: Vec<Card> = Vec::new();
+        for ((id, working, created, stopped, usage), (info, own)) in tails.into_iter().zip(infos) {
+            // Hook-driven when the chat's event log decides it; else the pid-file rule, as before.
+            let view = self.live_view(&info, stopped.then_some(created), usage, now);
+            let state = view
+                .as_ref()
+                .and_then(LiveView::wire_state)
+                .unwrap_or_else(|| state_of(info.status.as_deref(), info.waiting_for.as_deref(), working));
+            let question = view.as_ref().and_then(|v| v.wait.as_ref()).and_then(|w| w.q.as_ref()).and_then(question_card);
             let card = (state == "waiting").then(|| {
+                // tmux mode never reads the pane: the card comes from the hook wait alone (§5).
+                if tmux_mode.is_some() {
+                    return linux::card(view.as_ref().and_then(|v| v.wait.as_ref()), info.waiting_for.as_deref().unwrap_or("").trim());
+                }
                 let pane = match own {
                     Some((socket, pane)) => Wez::at(&capped, socket).get_text(pane, PROMPT_LINES).ok().map(|l| l.join("\n")),
                     None => info.pane_id.and_then(|pane| {
@@ -1221,20 +1426,51 @@ impl ComputerManager {
                         w.as_ref().and_then(|w| w.get_text(pane, PROMPT_LINES).ok()).map(|l| l.join("\n"))
                     }),
                 };
-                prompt_card(pane.as_deref(), info.waiting_for.as_deref().unwrap_or("").trim())
+                let (card, ident) = prompt_card(pane.as_deref(), info.waiting_for.as_deref().unwrap_or("").trim());
+                // AskUserQuestion's own options when the pane shows no dialog the parser knows.
+                match question {
+                    Some(q) if card["kind"] == "permission" && card["options"].as_array().is_none_or(Vec::is_empty) => q,
+                    _ => (card, ident),
+                }
             });
             let active = info.updated_at.map(|ms| ms as f64 / 1000.0).unwrap_or(0.0).max(created);
-            cards.push((id, state, card, active));
+            let mark = (info.waiting_for.clone(), info.status_updated_at);
+            cards.push((id, state, card, active, view, mark));
         }
         // 4. Apply and publish.
         let mut inner = lock(&self.inner);
-        for (id, state, card, active) in cards {
+        for (id, state, card, active, view, mark) in cards {
             let Some(chat) = inner.chats.get_mut(&id) else { continue };
+            let (activity, agents, model, key) = match &view {
+                Some(v) => (v.activity_text(), v.agents_running, v.model.clone(), v.key()),
+                None => (None, 0, None, String::new()),
+            };
+            if let Some(v) = &view
+                && let Some(rule) = v.fallback
+            {
+                let mark = format!("{rule}|{}", v.updated_at);
+                if chat.fb_logged != mark {
+                    self.log(&format!("pc {id}: live state {}/{} by the {rule} fallback", v.phase.as_str(), v.detail.unwrap_or("-")));
+                    chat.fb_logged = mark;
+                }
+            }
+            let live_changed = chat.live_key != key || chat.activity != activity || chat.agents_running != agents;
+            let model_changed = model.is_some() && chat.model != model;
+            chat.live_key = key;
+            chat.activity = activity;
+            chat.agents_running = agents;
+            if model.is_some() {
+                chat.model = model;
+            }
+            chat.live = view;
             let prompt = match card {
                 Some((mut prompt, ident)) => {
                     if chat.prompt_fp != ident {
                         chat.prompt_fp = ident;
                         chat.prompt_rev = next_revision(chat.prompt_rev, now);
+                        // Kept from the card's first pass only: a later pass under another dialog
+                        // with the same (stale) hook wait must not refresh it.
+                        chat.prompt_pid = mark;
                     }
                     prompt["revision"] = json!(chat.prompt_rev);
                     stamp_option_ids(&mut prompt);
@@ -1250,18 +1486,21 @@ impl ComputerManager {
                 chat.last_active = active;
             }
             let status_changed = chat.state != state || chat.prompt != prompt;
-            if status_changed {
+            if status_changed || live_changed {
                 chat.state = state;
                 chat.prompt = prompt;
                 chat.epoch = next_epoch(chat.epoch, now);
                 self.publish_status(chat);
             }
             // A state change also refreshes the row (as the box does for `state`), and so does new
-            // activity (the phone orders its list by `last_active`).
-            if status_changed || newer || session_changed.contains(&id) {
+            // activity (the phone orders its list by `last_active`). A live-only change rides on
+            // `status` alone.
+            if status_changed || newer || model_changed || session_changed.contains(&id) {
                 self.bus.publish("session", json!({"session": chat.json()}));
             }
         }
+        drop(inner);
+        self.live_gc(now);
     }
 
     /// Write bindings of a pass's chats: only a chat matched by its title (non-empty, no other live
@@ -1322,8 +1561,8 @@ impl ComputerManager {
     fn publish_status(&self, chat: &Chat) {
         self.bus.publish(
             "status",
-            json!({"session_id": chat.info.id, "state": chat.state, "activity": null,
-                   "prompt": chat.prompt, "epoch": chat.epoch}),
+            json!({"session_id": chat.info.id, "state": chat.state, "activity": chat.activity,
+                   "prompt": chat.prompt, "epoch": chat.epoch, "live": chat.live.as_ref().map(LiveView::wire_json)}),
         );
     }
 
@@ -1342,6 +1581,11 @@ impl ComputerManager {
     /// The `cwd` of a computer session (the slash-command list reads it).
     pub fn cwd(&self, id: &str) -> Option<String> {
         lock(&self.inner).chats.get(id).map(|c| c.info.cwd.clone())
+    }
+
+    /// The transcript of a computer session (the tool-detail route reads one call from it).
+    pub fn transcript(&self, id: &str) -> Option<PathBuf> {
+        lock(&self.inner).chats.get(id).map(|c| c.info.transcript.clone())
     }
 
     /// The pane a computer session is mapped to (wave 3 sends there).
@@ -1391,14 +1635,17 @@ impl ComputerManager {
 impl ComputerManager {
     /// Poll one chat's transcript: new rows go out as `message` events (not on the chat's first
     /// read), paired with the phone's queued messages first. Returns (last message streams, its
-    /// created time).
-    fn pull(&self, id: &str, reader: &Arc<Mutex<TranscriptReader>>, first: bool) -> (bool, f64) {
+    /// created time, it was interrupted).
+    fn pull(&self, id: &str, reader: &Arc<Mutex<TranscriptReader>>, first: bool) -> (bool, f64, bool) {
         let mut r = lock(reader);
         let changed = r.poll();
         let all: Vec<Value> = r.messages().iter().map(|m| serde_json::to_value(m).unwrap_or_default()).collect();
-        let last = all.last().map(|m| (m["status"] == "streaming", m["created"].as_f64().unwrap_or(0.0)));
+        let last = all.last().map(|m| (m["status"] == "streaming", m["created"].as_f64().unwrap_or(0.0), m["status"] == "stopped"));
         drop(r);
         let newly = self.pair(id, &all);
+        if self.tmux_mode() {
+            self.tmux_release_stop(id, &all);
+        }
         let outbox = lock(&self.inner).outbox.get(id).cloned().unwrap_or_default();
         if !first {
             for m in changed {
@@ -1415,7 +1662,7 @@ impl ComputerManager {
                 self.bus.publish("message", json!({"session_id": id, "message": value}));
             }
         }
-        last.unwrap_or((false, 0.0))
+        last.unwrap_or((false, 0.0, false))
     }
 
     /// Pair typed messages with transcript user records after their floor (same text, ignoring
@@ -1543,13 +1790,16 @@ impl ComputerManager {
     /// title, the same WezTerm processes). Every Err is a refusal: nothing was written.
     fn check_bound(&self, b: &Bound) -> Result<Target, String> {
         let own = (self.own_pids)();
-        let live = discover::candidates(&pidfile::read_all(&self.home), &own, &*self.procs);
+        let host = if self.tmux.get().is_some() { None } else { Some(discover::TERMINAL_HOST) };
+        let live = discover::candidates_in(&pidfile::read_all(&self.home), &own, &*self.procs, host);
         if !live.iter().any(|e| e.pid == Some(b.pid) && e.session_id.as_deref() == Some(b.sid.as_str())) {
             return Err(refusal(TAB_CHANGED, "this chat's Claude no longer runs there"));
         }
         let binding = match &b.link {
             Link::Title(binding) => binding,
             Link::Record(r) => return self.check_record(b, r),
+            // §3.4: server, pane, pane process, chain, copy mode, sync, input (pid file above).
+            Link::Tmux(t) => return self.tmux.get().ok_or_else(|| refusal(TAB_CHANGED, "tmux is off"))?.check(t),
         };
         let title = binding.title.trim();
         {
@@ -1595,7 +1845,12 @@ impl ComputerManager {
     fn transport(&self, id: &str) -> Result<PcTransport<'_>, ApiError> {
         let (_, bound) = self.bound(id)?;
         let target = self.check_bound(&bound).map_err(|e| refused_api(&e))?;
-        Ok(PcTransport { mgr: self, bound, tx: WezPaneTransport { cli: self.cli.clone(), target: target.at }, cols: target.cols })
+        let cols = target.cols;
+        let tx = match &bound.link {
+            Link::Tmux(bind) => PaneTx::Tmux(self.tmux_tx(&bound, bind, target).map_err(|e| refused_api(&e))?),
+            Link::Title(_) | Link::Record(_) => PaneTx::Wez(WezPaneTransport { cli: self.cli.clone(), target: target.at }),
+        };
+        Ok(PcTransport { mgr: self, bound, tx, cols })
     }
 
     /// The chat's tab for keys / answers / interrupt (waits [`TAB_WAIT`] for a send typing there).
@@ -1624,8 +1879,10 @@ impl ComputerManager {
 
     // -------------------------------------------------------------- send
 
-    /// `POST send` for a computer chat: `{text, client_id?}` → 202 `{session, message}` with the
-    /// queued message (pending → delivered | failed follow as `message` events). Terminal controls
+    /// `POST send` for a computer chat: `{text, client_id?, attachment_ids?}` → 202 `{session, message}`
+    /// with the queued message (pending → delivered | failed follow as `message` events). Each file is
+    /// named to Claude by a line `[attached: <full path>]` after the text, as in phone chats; text or
+    /// a file is needed. Terminal controls
     /// in the text are refused (400 `bad_text`; CR / CRLF become LF). A `client_id` already queued,
     /// being typed or delivered returns that message; one that failed with nothing typed is queued
     /// again; one that may have been typed (any byte may have reached the pane) is queued with the same
@@ -1636,16 +1893,27 @@ impl ComputerManager {
     /// one lock.
     pub fn send(self: &Arc<Self>, id: &str, body: &Value) -> Result<Value, ApiError> {
         let client_id = client_id_of(&body["client_id"])?;
-        let raw = body["text"].as_str().filter(|t| !t.trim().is_empty()).ok_or_else(|| api(400, "bad_request", "text is required"))?;
-        let text = wezpane::clean_text(raw).map_err(|e| api(400, "bad_text", &format!("This text can't be typed on the PC: {e}")))?;
+        let files = body["attachment_ids"].as_array().filter(|a| !a.is_empty());
+        let raw = match body["text"].as_str().filter(|t| !t.trim().is_empty()) {
+            Some(raw) => raw.trim_end(),
+            None if files.is_some() => "",
+            None => return Err(api(400, "bad_request", "text is required")),
+        };
+        let mut lines: Vec<String> = (!raw.is_empty()).then(|| raw.to_owned()).into_iter().collect();
+        if let Some(ids) = files {
+            let dir = self.attach_dir.get().ok_or_else(|| api(409, NOT_SUPPORTED, "Files can't be sent to a chat running on the PC"))?;
+            for id in ids {
+                lines.push(format!("[attached: {}]", attachment_in(Some(dir), id)?.display()));
+            }
+        }
+        let text = wezpane::clean_text(&lines.join("\n")).map_err(|e| api(400, "bad_text", &format!("This text can't be typed on the PC: {e}")))?;
         let text = text.trim_end().to_string();
         if text.len() > MAX_TEXT || text.encode_utf16().count() > MAX_PC_TEXT {
             return Err(api(413, "too_large", "The message is too long for a chat on the PC (10,000 characters at most)"));
         }
-        if body["attachment_ids"].as_array().is_some_and(|a| !a.is_empty()) {
-            return Err(api(409, NOT_SUPPORTED, "Files can't be sent to a chat running on the PC"));
-        }
-        let session = self.writable(id)?;
+        // tmux mode (§4.2): posted only, so a chat with no pane but a postable record takes it too.
+        let tmux = self.tmux_mode();
+        let session = if tmux { self.tmux_sendable(id, &text)? } else { self.writable(id)? };
         let mut recheck = false;
         if let Some(why) = lock(&self.sent).broken.clone() {
             return Err(api(409, SEND_NOT_READY, &format!("Sending to chats running on the PC is off: {why}")));
@@ -1667,6 +1935,9 @@ impl ComputerManager {
                 Prior::New | Prior::Requeue => {}
             }
         }
+        if tmux {
+            self.tmux_post_ok(id)?;
+        }
         if session["state"] == "waiting" && session["prompt"]["options"].as_array().is_some_and(|o| !o.is_empty()) {
             return Err(api(409, "prompt_open", "Answer Claude's prompt first"));
         }
@@ -1676,7 +1947,7 @@ impl ComputerManager {
         // (if the post is refused the worker types it, with its own look before the paste).
         let queued = lock(&self.inner).outbox.get(id).is_some_and(|o| o.iter().any(|e| matches!(e.delivery, "pending" | "submitting")));
         let posts = !is_command(&text) && self.post_target(id).is_some();
-        if !recheck && !queued && !posts && self.fresh_state(id) == Some("idle") {
+        if !tmux && !recheck && !queued && !posts && self.fresh_state(id) == Some("idle") {
             let t = self.transport(id)?;
             let lines = t.screen_styled(wezpane::BOX_LINES);
             match read_box(&lines.join("\n"), None) {
@@ -1765,7 +2036,8 @@ impl ComputerManager {
         self.fail_waiting(&mut inner, id, error);
     }
 
-    /// The chat's send worker: one message at a time, in order, each once Claude is idle; each typed
+    /// The chat's send worker: one message at a time, in order, each posted to Claude's inbox at
+    /// once (Claude queues it mid-turn) or else typed once Claude is idle; each typed
     /// at most once (its id is recorded before the paste, see [`SentStore`]).
     fn work(&self, id: &str) {
         loop {
@@ -1781,17 +2053,16 @@ impl ComputerManager {
                 next.unwrap()
             };
             // 1. Claude idle (not working, no dialog). Gone → every queued one fails.
-            loop {
-                self.refresh_if_stale();
-                match self.fresh_state(id) {
-                    None => {
-                        self.fail_all(id, "claude_exited");
-                        lock(&self.inner).workers.remove(id);
-                        return;
-                    }
-                    Some("idle") => break,
-                    Some(_) => std::thread::sleep(timing.idle_poll),
-                }
+            // inbox-now: a message that goes to Claude's inbox does not wait for idle: Claude
+            // queues it itself, like a message typed into its box mid-turn, and takes it at the next
+            // tool boundary or turn end. Only the typed path below waits for idle.
+            // stop-live: after Esc from the phone Claude holds inbox posts until a prompt is typed,
+            // so the next message is typed (waiting for idle like any typed one).
+            let stopped = self.phone_stopped(id);
+            let tmux = self.tmux_mode(); // never typed: nothing waits for idle
+            let via_inbox = tmux || (!stopped && !is_command(&next.text) && self.post_target(id).is_some());
+            if !self.wait_live(id, !via_inbox, &timing) {
+                return;
             }
             let reader = lock(&self.inner).chats.get(id).map(|c| c.reader.clone());
             let Some(reader) = reader else { continue };
@@ -1809,14 +2080,25 @@ impl ComputerManager {
                 self.set_delivery(id, &cid, "failed", Some(wezpane::FAIL_UNCONFIRMED));
                 continue;
             }
+            // tmux mode (§4.2): posted, or failed with nothing typed.
+            if tmux {
+                self.tmux_deliver(id, &next, &reader, &timing);
+                continue;
+            }
             // WP-B: through Claude's inbox when the chat's live record has a pipe: nothing is typed
             // and the box is never read. Slash commands and `!bash` stay typed (the inbox never
             // runs them). Refused (`Unsent`) = surely not delivered: typed below, in this turn.
-            if !is_command(&next.text)
+            if !stopped
+                && !is_command(&next.text)
                 && let Some((link, record)) = self.post_target(id)
                 && self.post(id, &next, &reader, &timing, link, &record)
             {
                 continue;
+            }
+            // The post was refused (or there is no record any more): it is typed, and typing waits
+            // for Claude to be idle (never into a running turn).
+            if via_inbox && !self.wait_live(id, true, &timing) {
+                return;
             }
             // 3. The tab, bound and checked, held from the first look through Enter.
             let transport = match self.transport(id) {
@@ -1874,7 +2156,7 @@ impl ComputerManager {
                 && let Some(e) = lock(&self.inner).outbox.get_mut(id).and_then(|o| o.iter_mut().find(|e| e.client_id == cid))
             {
                 e.paste_proof = Some(PasteProof {
-                    marker, bound: transport.bound.clone(), pane: transport.tx.target.clone(), claude_created,
+                    marker, bound: transport.bound.clone(), pane: transport.tx.at().clone(), claude_created,
                 });
             }
             drop(tab);
@@ -1906,6 +2188,9 @@ impl ComputerManager {
             match result {
                 Delivered::Yes => {
                     self.set_delivery(id, &cid, "delivered", None);
+                    if stopped {
+                        self.set_phone_stop(id, false); // a typed prompt went in: Claude takes posts again
+                    }
                     std::thread::sleep(timing.settle);
                 }
                 Delivered::NotTyped(why) if why == wezpane::NOT_DIALOG => {
@@ -1928,6 +2213,24 @@ impl ComputerManager {
                         self.set_delivery(id, &cid, "failed", Some(&error));
                     }
                 }
+            }
+        }
+    }
+
+    /// Claude still runs (and, with `idle`, waits until it is idle: not working, no dialog). Gone:
+    /// every queued message fails, the worker is released and false comes back (the worker ends).
+    fn wait_live(&self, id: &str, idle: bool, timing: &PcTiming) -> bool {
+        loop {
+            self.refresh_if_stale();
+            match self.fresh_state(id) {
+                None => {
+                    self.fail_all(id, "claude_exited");
+                    lock(&self.inner).workers.remove(id);
+                    return false;
+                }
+                Some("idle") => return true,
+                Some(_) if !idle => return true,
+                Some(_) => std::thread::sleep(timing.idle_poll),
             }
         }
     }
@@ -1962,6 +2265,7 @@ impl ComputerManager {
             }
         }
         let sent = link.post_to(record, &e.text, cid);
+        let clean = sent.is_ok();
         match &sent {
             Ok(()) => self.log(&format!("computer {id}: message {cid} posted to Claude's inbox")),
             Err(PostError::Unsent(why)) => self.log(&format!("computer {id}: inbox refused message {cid} ({why}); typing it instead")),
@@ -1985,7 +2289,8 @@ impl ComputerManager {
                 }
             }
         }
-        let deadline = Instant::now() + timing.send.ack_wait;
+        let posted_at = Instant::now();
+        let deadline = posted_at + timing.send.ack_wait;
         loop {
             self.pull(id, reader, false);
             if self.delivered(id, cid) {
@@ -1997,7 +2302,12 @@ impl ComputerManager {
                 std::thread::sleep(timing.settle);
                 return true;
             }
-            if Instant::now() >= deadline {
+            // A clean post made mid-turn reaches the transcript only at Claude's next tool boundary or
+            // turn end (2.1.337's enqueue record carries no text, measured 12-07): while the pid file
+            // still says working/waiting, keep waiting (up to POSTED_TURN_CAP) instead of failing it.
+            // tmux mode only (Windows keeps its 15 s), and by the pid file read now.
+            let busy = clean && self.busy_now(id);
+            if Instant::now() >= deadline && !(busy && posted_at.elapsed() < POSTED_TURN_CAP) {
                 self.set_delivery(id, cid, "failed", Some(wezpane::FAIL_UNCONFIRMED));
                 return true;
             }
@@ -2037,7 +2347,7 @@ impl ComputerManager {
         let Some(proof) = e.paste_proof.as_ref().filter(|_| same) else { return unsure() };
         let Ok(transport) = self.transport(id) else { return unsure() };
         let Some(tab) = self.tabs.acquire(id, WORKER_TAB_WAIT) else { return unsure() };
-        if proof.bound != transport.bound || proof.pane != transport.tx.target
+        if proof.bound != transport.bound || proof.pane != *transport.tx.at()
             || self.procs.created(transport.bound.pid) != Some(proof.claude_created)
         {
             return unsure();
@@ -2139,6 +2449,9 @@ impl ComputerManager {
     /// Interrupt = Esc, only while Claude works or asks and the screen shows it (a fresh read).
     pub fn interrupt(&self, id: &str) -> Result<Value, ApiError> {
         self.writable(id)?;
+        if self.tmux_mode() {
+            return self.tmux_esc(id, None);
+        }
         match self.fresh_state(id) {
             None => return Err(not_found()),
             Some("working" | "waiting") => {}
@@ -2155,6 +2468,7 @@ impl ComputerManager {
             return Err(idle());
         }
         t.write_keys(&[Key::Escape]).map_err(|_| unreachable_api())?;
+        self.set_phone_stop(id, true);
         self.reply_session(id)
     }
 
@@ -2180,6 +2494,9 @@ impl ComputerManager {
         let list = keys.as_array().filter(|k| !k.is_empty() && k.len() <= 16).ok_or_else(bad)?;
         let keys: Vec<Key> = list.iter().map(|k| k.as_str().and_then(Key::from_name).ok_or_else(bad)).collect::<Result<_, _>>()?;
         let session = self.writable(id)?;
+        if self.tmux_mode() {
+            return self.tmux_keys(id, &keys, card_rev);
+        }
         let only_esc = keys.iter().all(|k| *k == Key::Escape);
         match self.fresh_state(id) {
             None => return Err(not_found()),
@@ -2227,6 +2544,9 @@ impl ComputerManager {
                 return Err(if i == 0 { stale() } else { prompt_changed(i, keys.len()) });
             }
             t.write_keys(&[*k]).map_err(|_| if i == 0 { unreachable_api() } else { prompt_changed(i, keys.len()) })?;
+            if *k == Key::Escape {
+                self.set_phone_stop(id, true); // stop-live: an Esc from the phone, like interrupt
+            }
             if closes && i + 1 < keys.len() {
                 std::thread::sleep(settle);
                 let still = match (classify(&t.screen(PROMPT_LINES).join("\n"), None), &card) {
@@ -2251,6 +2571,9 @@ impl ComputerManager {
         let option_id = body["option_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 8)
             .ok_or_else(|| api(400, "bad_request", "option_id is required"))?.to_owned();
         let session = self.writable(id)?;
+        if self.tmux_mode() {
+            return self.tmux_choose(id, revision, &option_id);
+        }
         let ident = {
             let inner = lock(&self.inner);
             let chat = inner.chats.get(id).ok_or_else(not_found)?;
@@ -2321,12 +2644,16 @@ impl ComputerManager {
     /// Claude, unique title, same WezTerm processes), is activated in the user's window: never moved,
     /// nothing typed ([`super::mux::Mux::show_in_place`]). 409 `computer_read_only` if unbound.
     pub fn show(&self, id: &str, mux: &super::mux::Mux) -> Result<Value, ApiError> {
+        if self.tmux.get().is_some() {
+            return self.show_tmux(id);
+        }
         let (_, bound) = self.bound(id)?;
         // A record binding names the mux pane itself (WEZTERM_PANE, on the mux socket); a title
         // binding carries the mux pane next to the read pane.
         let target = match &bound.link {
             Link::Record(r) => Some((r.pane, r.generation)),
             Link::Title(b) => b.mux.as_ref().map(|(p, _)| *p).zip(b.mux_gen),
+            Link::Tmux(_) => None,
         };
         let Some((pane, generation)) = target else {
             return Err(api(409, READ_ONLY, "Can't reach this tab on the PC"));
@@ -2776,6 +3103,47 @@ mod tests {
         assert_eq!(texts, ["hello pc", "hi from pc"]);
         assert!(!cli.wrote(), "read side never writes to a pane");
         assert!(lock(&cli.calls).iter().all(|c| c[2] != "get-text"), "no pane text unless waiting");
+        assert!(s["live"].is_null() && s["activity"].is_null(), "live engine off: as before");
+    }
+
+    // Live state (state-design.md C): with the chat's hook event log the PC chat shows what it
+    // runs; without one it keeps the pid-file rule.
+    #[test]
+    fn a_chat_with_an_event_log_shows_the_tool_it_runs() {
+        let (home, procs, cli, bus) = setup();
+        let m = manager(home.path(), procs, cli, HashSet::new(), bus.clone());
+        let dir = home.path().join("events");
+        m.set_live(dir.clone());
+        m.tick();
+        let s = &m.sessions()[0];
+        assert_eq!((s["state"].as_str(), s["activity"].as_str(), s["agents_running"].as_u64()), (Some("idle"), None, Some(0)));
+        assert_eq!(s["live"]["source"], "pidfile", "no event log: the pid-file rule");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = [
+            json!({"v": 1, "ts": 1795229480.0, "e": "SessionStart", "sid": S1, "src": "startup"}),
+            json!({"v": 1, "ts": 1795229481.0, "e": "UserPromptSubmit", "sid": S1, "prompt_id": "p1"}),
+            json!({"v": 1, "ts": 1795229481.5, "e": "SubagentStart", "sid": S1, "agent": "a1", "agent_type": "Explore"}),
+            json!({"v": 1, "ts": 1795229482.0, "e": "PreToolUse", "sid": S1, "tool": "Bash", "tuid": "t1", "sum": "💻 cargo test"}),
+        ];
+        std::fs::write(dir.join(format!("{S1}.jsonl")), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let cursor = bus.cursor();
+        m.tick();
+        let s = &m.sessions()[0];
+        assert_eq!((s["state"].as_str(), s["activity"].as_str()), (Some("working"), Some("💻 cargo test")));
+        assert_eq!(s["agents_running"], 1);
+        assert_eq!((s["live"]["phase"].as_str(), s["live"]["detail"].as_str(), s["live"]["source"].as_str()), (Some("working"), Some("tool"), Some("hooks")));
+        let status: Vec<Value> = events(&bus, &cursor).into_iter().filter(|(k, _)| k == "status").map(|(_, d)| d).collect();
+        let last = status.last().unwrap();
+        assert_eq!((last["state"].as_str(), last["activity"].as_str()), (Some("working"), Some("💻 cargo test")));
+        assert_eq!(last["live"]["tool"]["name"], "Bash");
+        // The turn ends: idle with the agent still running in the background.
+        let mut f = std::fs::OpenOptions::new().append(true).open(dir.join(format!("{S1}.jsonl"))).unwrap();
+        std::io::Write::write_all(&mut f, format!("{}\n", json!({"v": 1, "ts": 1795229490.0, "e": "Stop", "sid": S1,
+            "bg": [{"id": "a1", "type": "Explore", "status": "running"}]})).as_bytes()).unwrap();
+        m.tick();
+        let s = &m.sessions()[0];
+        assert_eq!((s["state"].as_str(), s["activity"].as_str()), (Some("idle"), Some("1 agent running")));
+        assert_eq!(s["live"]["detail"], "background");
     }
 
     #[test]
@@ -4246,6 +4614,83 @@ mod send_tests {
         assert!(lock(&inbox.posts).is_empty(), "slash commands are typed, never posted");
         let sends = lock(&r.cli.sends).clone();
         assert!(!sends.is_empty() && sends.iter().all(|(sock, args, _)| sock == "sock" && args.contains(&"117".to_string())), "{sends:?}");
+    }
+
+    // inbox-now (1): while Claude works on the PC, messages with a live record are posted at once
+    // (Claude queues them like text typed mid-turn), in order, each delivered by its enqueue record;
+    // nothing waits for idle and nothing is typed.
+    #[test]
+    fn inbox_now_a_pc_chat_posts_mid_turn_without_waiting_for_idle() {
+        let (r, inbox, reg) = inbox_rig(None);
+        record(&reg, 30852, 5000, 116);
+        status(&r, "busy");
+        r.m.tick();
+        r.m.send(&id(), &json!({"text": "also check the logs", "client_id": "n1"})).unwrap();
+        r.m.send(&id(), &json!({"text": "and the tests", "client_id": "n2"})).unwrap();
+        assert_eq!(settled(&r, "n1"), ("delivered".into(), None));
+        assert_eq!(settled(&r, "n2"), ("delivered".into(), None));
+        let posts: Vec<String> = lock(&inbox.posts).iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(posts, ["also check the logs", "and the tests"], "once each, in order, while busy");
+        assert!(!r.cli.wrote(), "nothing typed: {:?}", lock(&r.cli.sends));
+    }
+
+    // inbox-now (2): a slash command is typed, never posted, so it still waits for idle.
+    #[test]
+    fn inbox_now_a_pc_chat_command_still_waits_for_idle() {
+        let (r, inbox, reg) = inbox_rig(None);
+        record(&reg, 30852, 5000, 116);
+        status(&r, "busy");
+        r.m.tick();
+        r.m.send(&id(), &json!({"text": "/compact", "client_id": "n3"})).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!r.cli.wrote(), "nothing typed while Claude works");
+        status(&r, "idle");
+        assert_eq!(settled(&r, "n3").0, "delivered");
+        assert!(lock(&inbox.posts).is_empty());
+        assert_eq!(r.cli.writes().0, ["/compact"], "typed once idle");
+    }
+
+    // inbox-now (3): a post refused mid-turn (`Unsent`) is typed, and typing waits for idle: never
+    // into the running turn; typed exactly once.
+    #[test]
+    fn inbox_now_a_refused_mid_turn_post_is_typed_only_once_idle() {
+        let (r, inbox, reg) = inbox_rig(Some(PostError::Unsent("connect: refused".into())));
+        record(&reg, 30852, 5000, 116);
+        status(&r, "busy");
+        r.m.tick();
+        r.m.send(&id(), &json!({"text": "type me later", "client_id": "n4"})).unwrap();
+        wait("the post", 5.0, || !lock(&inbox.posts).is_empty());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!r.cli.wrote(), "not typed into the turn: {:?}", lock(&r.cli.sends));
+        status(&r, "idle");
+        assert_eq!(settled(&r, "n4"), ("delivered".into(), None));
+        assert_eq!(lock(&inbox.posts).len(), 1, "posted once");
+        let (pastes, keys) = r.cli.writes();
+        assert_eq!((pastes, keys), (vec!["type me later".to_owned()], vec![b"\r".to_vec()]));
+    }
+
+    // stop-live: after the phone's stop (Esc) Claude holds inbox posts until a prompt is typed in
+    // its box, so the next message is typed, not posted; once a typed one is delivered, messages
+    // are posted again.
+    #[test]
+    fn after_a_phone_stop_the_next_message_is_typed_not_posted() {
+        let (r, inbox, reg) = inbox_rig(None);
+        record(&reg, 30852, 5000, 116);
+        status(&r, "busy");
+        r.m.tick();
+        r.cli.set_text(1, &claude_working(""));
+        r.m.interrupt(&id()).unwrap();
+        status(&r, "idle");
+        r.cli.set_text(1, &claude_screen(""));
+        r.m.tick();
+        r.m.send(&id(), &json!({"text": "after the stop", "client_id": "ps1"})).unwrap();
+        assert_eq!(settled(&r, "ps1"), ("delivered".into(), None));
+        assert!(lock(&inbox.posts).is_empty(), "{:?}", lock(&inbox.posts));
+        let (pastes, keys) = r.cli.writes();
+        assert_eq!((pastes, keys), (vec!["after the stop".to_owned()], vec![b"\x1b".to_vec(), b"\r".to_vec()]));
+        r.m.send(&id(), &json!({"text": "posted again", "client_id": "ps2"})).unwrap();
+        assert_eq!(settled(&r, "ps2"), ("delivered".into(), None));
+        assert_eq!(*lock(&inbox.posts), [("posted again".to_owned(), "ps2".to_owned())]);
     }
 }
 

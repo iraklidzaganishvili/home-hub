@@ -20,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import com.ikohub.ui.pressShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -64,6 +65,8 @@ internal fun CBoxRunOnRow(router: CBoxRouter) {
                 val selected = m == picked
                 val reason = runOnReason(reach[m])
                 val enabled = reason == null
+                // 12-03: the press shows on the chip, not on the 48 dp touch box around it.
+                val press = com.ikohub.ui.rememberPress()
                 Text(m.label, style = Term.small.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
                     color = when {
                         !enabled -> TermColors.faint
@@ -75,11 +78,11 @@ internal fun CBoxRunOnRow(router: CBoxRouter) {
                             this.selected = selected
                             if (!enabled) { disabled(); stateDescription = reason ?: "" }
                         }
-                        .clickable(enabled = enabled, role = Role.RadioButton) {
+                        .clickable(interactionSource = press, indication = null, enabled = enabled, role = Role.RadioButton) {
                             haptic.performHapticFeedback(HapticFeedbackType.SegmentTick); router.pick(m)
                         }
                         .padding(vertical = 9.dp)
-                        .clip(CircleShape)
+                        .pressShape(press, CircleShape)
                         .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else TermColors.raisedHigh)
                         .border(1.dp, if (selected) TermColors.text.copy(alpha = 0.18f) else Color.Transparent, CircleShape)
                         .padding(horizontal = 12.dp, vertical = 6.dp))

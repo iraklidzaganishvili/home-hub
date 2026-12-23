@@ -139,6 +139,19 @@ const SSH_PINNING: [&str; 10] = [
 /// the host, user, port or proxy; host keys must already be known (no trust on first use).
 pub fn default_targets(system_root: &Path, pwsh: Option<PathBuf>) -> Vec<Target> {
     let ssh = system_root.join(r"System32\OpenSSH\ssh.exe").to_string_lossy().into_owned();
+    let shell = pwsh
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            system_root
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                .to_string_lossy()
+                .into_owned()
+        });
+    targets_with(ssh, vec![shell, "-NoLogo".into()])
+}
+
+/// The three targets, by this machine's ssh client and the command line of its own shell.
+fn targets_with(ssh: String, pc: Vec<String>) -> Vec<Target> {
     let pinned = || -> Vec<String> {
         let mut argv = vec![ssh.clone()];
         argv.extend(SSH_PINNING.iter().map(|a| a.to_string()));
@@ -155,18 +168,10 @@ pub fn default_targets(system_root: &Path, pwsh: Option<PathBuf>) -> Vec<Target>
         argv.extend(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-T", dest, "exit"].map(String::from));
         Some(argv)
     };
-    let shell = pwsh
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| {
-            system_root
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
-                .to_string_lossy()
-                .into_owned()
-        });
     vec![
         Target { id: "laptop".into(), name: "laptop".into(), argv: ssh_argv(LAPTOP_SSH), probe: ssh_probe(LAPTOP_SSH) },
         Target { id: "pi".into(), name: "pi".into(), argv: ssh_argv(PI_SSH), probe: ssh_probe(PI_SSH) },
-        Target { id: "pc".into(), name: "pc".into(), argv: vec![shell, "-NoLogo".into()], probe: None },
+        Target { id: "pc".into(), name: "pc".into(), argv: pc, probe: None },
     ]
 }
 
@@ -200,6 +205,67 @@ pub fn comp_targets(settings: &TermSettings) -> Result<Vec<Target>, String> {
         .map(|p| PathBuf::from(p).join(r"PowerShell\7\pwsh.exe"))
         .filter(|p| p.is_file());
     apply_settings(default_targets(&root, pwsh), settings)
+}
+
+/// pc's targets on Arch: the same ssh ones, and the user's login shell. The shell runs in a systemd
+/// scope of its own, outside the agent's service: a tmux server first started from a phone console
+/// is then not taken down when the agent restarts.
+#[cfg(unix)]
+pub fn linux_targets(settings: &TermSettings) -> Result<Vec<Target>, String> {
+    // SAFETY: getuid has no failure mode and touches no memory.
+    let uid = unsafe { libc::getuid() }.to_string();
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let shell = users
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .find(|user| user.get(2) == Some(&uid.as_str()))
+        .and_then(|user| user.get(6).filter(|shell| Path::new(shell).is_file()).map(|shell| shell.to_string()))
+        .unwrap_or_else(|| "/bin/bash".into());
+    const SCOPE: &str = "/usr/bin/systemd-run";
+    let mut pc = Vec::new();
+    if Path::new(SCOPE).is_file() && std::env::var_os("XDG_RUNTIME_DIR").is_some() {
+        pc.extend([SCOPE, "--user", "--scope", "--quiet", "--collect", "--description=home hub console", "--"].map(String::from));
+    }
+    pc.extend([shell, "-l".into()]);
+    apply_settings(targets_with("/usr/bin/ssh".into(), pc), settings)
+}
+
+/// Ends everything still in the console's terminal session. An interactive shell puts each job in
+/// a process group of its own, so killing the shell's group would leave its background jobs. A tmux
+/// server is a session of its own and is never in here: only the client in the console goes.
+#[cfg(unix)]
+fn end_session(leader: u32, exited: bool) {
+    // The shell is gone and its number is in use again: nothing of the console is left.
+    if leader <= 1 || (exited && Path::new(&format!("/proc/{leader}")).exists()) {
+        return;
+    }
+    let members = || -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|item| item.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|pid| {
+                // `pid (comm) state ppid pgrp session ...`
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                let mut fields = stat.rsplit_once(')').map_or("", |(_, tail)| tail).split_whitespace();
+                !matches!(fields.next(), None | Some("Z")) && fields.nth(2) == Some(leader.to_string().as_str())
+            })
+            .collect()
+    };
+    // Hang up first, as closing a terminal does (the shell saves its history), then no more asking.
+    for (signal, waits) in [(libc::SIGHUP, 10), (libc::SIGKILL, 20)] {
+        for pid in members() {
+            // SAFETY: a plain syscall on a pid just read from /proc.
+            unsafe { libc::kill(pid, signal) };
+        }
+        for _ in 0..waits {
+            if members().is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ target health
@@ -566,7 +632,16 @@ impl Broker {
     /// `PtyHost::kill` waits for the exit, so it runs on a blocking thread.
     async fn kill_blocking(&self, name: String) -> Result<(), String> {
         let host = self.host.clone();
-        tokio::task::spawn_blocking(move || host.kill(&name)).await.unwrap_or_else(|_| Err("kill task failed".into()))
+        tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            if let Some(proc) = host.get(&name)
+                && let Some(pid) = proc.pid()
+            {
+                end_session(pid, proc.exit_code().is_some());
+            }
+            host.kill(&name)
+        })
+        .await.unwrap_or_else(|_| Err("kill task failed".into()))
     }
 
     /// Close viewers, then kill. A failed kill keeps the record (retried by the reaper).

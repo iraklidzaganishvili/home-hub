@@ -1,0 +1,23 @@
+#!/bin/sh
+# Stands in for ~/.config/bin/arch-updates in tests and trial runs of the agent. Installs nothing.
+# Link it into a made-up HOME as .config/bin/arch-updates. Beside the link:
+#   arch-updates.log   what it was asked, one line per call
+#   arch-updates.fail  if there: every call fails with this sentence
+#   arch-updates.slow  if there: every call but status takes this many seconds
+echo "$*" >>"$0.log"
+if [ -e "$0.fail" ]; then
+    cat "$0.fail" >&2
+    exit 1
+fi
+if [ "$1" = status ]; then
+    cat <<'JSON'
+{"v": 1, "machine": "pc-arch", "checked_at": 1798000000, "check_error": null, "last_upgrade_at": 1796800000,
+ "count": 2, "packages": [{"name": "linux-lts", "old": "6.18.67-1", "new": "6.18.70-1"}, {"name": "systemd", "old": "259-1", "new": "259.1-1"}],
+ "aur": [{"name": "yay", "old": "12.5.0-1", "new": "12.5.1-1"}], "held": [],
+ "restart_needed": true, "restart_for": ["linux-lts", "systemd"], "restart_pending": false, "downloaded": true,
+ "due": false, "due_at": 1799503200, "security": [], "news": [], "notice": null, "run": null,
+ "not_in_the_contract": {"kept": true}}
+JSON
+elif [ -e "$0.slow" ]; then
+    sleep "$(cat "$0.slow")"
+fi

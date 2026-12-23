@@ -5,7 +5,6 @@ import android.graphics.Canvas
 import android.webkit.WebView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
@@ -201,7 +200,7 @@ private fun VizCard(
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(10.dp)
-    Box(modifier.fillMaxWidth().height(height.dp).clip(shape).background(TermColors.raised).border(1.dp, TermColors.rule, shape)) {
+    Box(modifier.fillMaxWidth().height(height.dp).clip(shape).background(TermColors.raised)) {
         content()
         // Takes every touch: taps open the full-screen view, drags fall through to the chat's scroll.
         Box(Modifier.matchParentSize().clickable(onClick = onTap))

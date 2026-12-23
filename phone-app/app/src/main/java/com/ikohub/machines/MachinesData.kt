@@ -1,5 +1,6 @@
 package com.ikohub.machines
 
+import androidx.compose.runtime.Immutable
 import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
@@ -7,9 +8,8 @@ import org.json.JSONObject
 // Machines tab data: hub-api GET /api/machines (laptop + pi) and pc-agent GET /api/sysinfo (pc).
 // Every field is optional so an older server still renders what it has.
 
-internal data class Usage(val total: Long, val used: Long) {
+@Immutable internal data class Usage(val total: Long, val used: Long) {
     val fraction get() = if (total > 0) (used.toDouble() / total).coerceIn(0.0, 1.0) else 0.0
-    val percent get() = (fraction * 100).toInt()
 }
 
 internal data class Disk(val mount: String, val total: Long, val used: Long, val free: Long) {
@@ -40,17 +40,36 @@ internal data class Stats(
 ) {
     /** `/` or `C:` first, else the biggest. */
     val mainDisk get() = disks.firstOrNull { it.mount == "/" || it.mount.equals("C:", true) } ?: disks.maxByOrNull { it.total }
-    val maxTemp get() = temps.maxByOrNull { it.c }
+    val hottest get() = temps.maxByOrNull { it.c }
+    val fullest get() = disks.maxByOrNull { it.fraction }
 }
 
 internal data class Service(val id: String, val name: String, val description: String, val active: Boolean,
     val state: String, val sub: String, val since: Long?) {
     val failed get() = state == "failed"
-    val stateText get() = if (active) sub.ifBlank { "active" } else state
+    /** systemd starts it again and again. */
+    val looping get() = state == "activating" && sub == "auto-restart"
 }
 
 internal data class Container(val name: String, val state: String, val status: String) {
     val running get() = state == "running"
+    val unhealthy get() = running && "unhealthy" in status
+    /** Stopped within the last day or two (docker's own wording): news. One that ended months ago is not. */
+    val justStopped get() = !running && state != "created" && RecentStop.containsMatchIn(status)
+
+    private companion object {
+        val RecentStop = Regex("""(second|minute|hour)s? ago""")
+    }
+}
+
+/** Why a machine's numbers are not fresh. */
+internal enum class Trouble {
+    /** No answer: off, asleep, or the network is down. */
+    Silent,
+    /** It answered but refused the app's token. */
+    Refused,
+    /** It answered with an error or something unreadable. */
+    Broken,
 }
 
 internal data class Machine(
@@ -58,22 +77,25 @@ internal data class Machine(
     val name: String,
     val role: String,
     val online: Boolean,
-    val error: String? = null,
     val stats: Stats? = null,
     val services: List<Service> = emptyList(),
     val containers: List<Container> = emptyList(),
-    /** Only reachability is known (old pc-agent without /api/sysinfo). */
+    /** Only reachability is known (an agent without /api/sysinfo). */
     val limited: Boolean = false,
-    /** The last refresh failed; these numbers are from before. */
-    val stale: Boolean = false,
-)
+    val trouble: Trouble? = null,
+    /** Epoch seconds of the last answer; the numbers are from then. Null = it never answered. */
+    val seenAt: Long? = null,
+) {
+    /** It stopped answering; [stats] and [services] are what it said last. */
+    val stale get() = !online && seenAt != null
+}
 
-private fun JSONObject.str(field: String): String? = when (val value = opt(field)) {
+internal fun JSONObject.str(field: String): String? = when (val value = opt(field)) {
     is String -> value.takeIf(String::isNotBlank)
     else -> null
 }
 
-private fun JSONObject.long(field: String): Long? = when (val value = opt(field)) {
+internal fun JSONObject.long(field: String): Long? = when (val value = opt(field)) {
     is Number -> value.toLong()
     is String -> value.toLongOrNull()
     else -> null
@@ -84,7 +106,7 @@ private fun JSONObject.double(field: String): Double? = when (val value = opt(fi
     else -> null
 }
 
-private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull(::optJSONObject)
+internal fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull(::optJSONObject)
 
 private fun usage(json: JSONObject?): Usage? {
     json ?: return null
@@ -140,7 +162,6 @@ internal fun parseMachine(json: JSONObject): Machine? {
         name = json.str("name") ?: id,
         role = json.str("role").orEmpty(),
         online = json.optBoolean("online", false),
-        error = json.str("error"),
         stats = stats(json.optJSONObject("stats")),
         services = json.optJSONArray("services").objects().mapNotNull {
             val sid = it.str("id") ?: return@mapNotNull null
@@ -172,36 +193,28 @@ internal val ServerIds = listOf("laptop", "pi")
  */
 internal val ConsoleMachineIds = setOf("laptop", "pi", "pc")
 
-/** The console target for [machine]'s Terminal button, or null when it has none. */
-internal fun consoleTarget(machine: Machine): String? =
-    machine.id.takeIf { it in ConsoleMachineIds && com.ikohub.term.consoleAllowed(it) }
-
-/** pc when only `/api/health` answered (pc-agent not yet updated). */
-internal fun pcFromHealth(raw: String): Machine {
-    val host = runCatching { JSONObject(raw).str("host") }.getOrNull()
-    return Machine("pc", "pc", listOfNotNull(PcRole, host).joinToString(" · "), online = true, limited = true)
-}
-
-internal fun offline(id: String, error: String?, role: String = if (id == "pc") PcRole else "") =
-    Machine(id, id, role, online = false, error = error)
-
 /**
- * Next list after a refresh. A failed source keeps its last numbers marked stale
- * (one bad poll shouldn't blank the screen); without history it shows offline rows.
+ * The console target for [machine]'s Terminal button, or null when it has none. Every console, laptop's and pi's
+ * too, runs on the PC's agent (`term`), so none is offered while the booted side doesn't serve it.
  */
-internal fun merge(previous: List<Machine>, servers: Result<List<Machine>>, pc: Machine): List<Machine> {
-    val old = previous.associateBy(Machine::id)
-    val serverRows = servers.fold(
-        onSuccess = { rows -> ServerIds.map { id -> rows.firstOrNull { it.id == id } ?: offline(id, "not reported") } +
-            rows.filter { it.id !in ServerIds && it.id != "pc" } },
-        onFailure = { error ->
-            ServerIds.map { id ->
-                old[id]?.takeIf { it.online }?.copy(stale = true, error = error.message)
-                    ?: offline(id, error.message ?: "hub-api unreachable")
-            }
-        },
-    )
-    return serverRows + pc
+internal fun consoleTarget(machine: Machine, side: com.ikohub.PcSide? = com.ikohub.PcHost.side.value): String? =
+    machine.id.takeIf { it in ConsoleMachineIds && com.ikohub.term.consoleAllowed(it) && side?.has("term") != false }
+
+/** pc when only `/api/health` answered: its agent has no `/api/sysinfo`. */
+internal val pcWithoutStats = Machine("pc", "pc", PcRole, online = true, limited = true)
+
+internal fun offline(id: String, trouble: Trouble = Trouble.Silent) =
+    Machine(id, id, if (id == "pc") PcRole else "", online = false, trouble = trouble)
+
+/** A machine keeps its last answer this long before it counts as gone: one missed poll must not blink the screen. */
+internal const val GraceS = 14L
+
+/** [old] after a poll that brought [fresh]. A machine that stops answering keeps its last numbers, marked stale. */
+internal fun settle(old: Machine?, fresh: Machine, now: Long): Machine = when {
+    fresh.online -> fresh.copy(seenAt = now)
+    old?.seenAt == null -> fresh
+    old.online && now - old.seenAt < GraceS -> old
+    else -> old.copy(online = false, trouble = fresh.trouble ?: Trouble.Silent)
 }
 
 // --- formatting ----------------------------------------------------------------
@@ -223,18 +236,18 @@ internal fun formatBytes(bytes: Long): String {
 
 internal fun formatRate(bps: Long) = formatBytes(bps) + "/s"
 
-internal fun formatUptime(seconds: Long): String {
-    val days = seconds / 86_400
-    val hours = seconds % 86_400 / 3600
-    val minutes = seconds % 3600 / 60
-    return when {
-        days > 0 -> "${days}d ${hours}h"
-        hours > 0 -> "${hours}h ${minutes}m"
-        else -> "${minutes}m"
-    }
+/** "12 min", "5 h", "73 days": one unit, enough for "up ..." and "... ago". */
+internal fun formatSpan(seconds: Long): String = when {
+    seconds < 3600 -> "${(seconds / 60).coerceAtLeast(1)} min"
+    seconds < 48 * 3600 -> "${seconds / 3600} h"
+    else -> "${seconds / 86_400} days"
 }
 
-internal fun formatPct(value: Double) =
-    if (value < 10) String.format(Locale.US, "%.1f%%", value) else "${value.toInt()}%"
+internal fun formatAgo(seconds: Long): String = if (seconds < 60) "just now" else formatSpan(seconds) + " ago"
 
-internal fun formatLoad(load: List<Double>) = load.joinToString(" ") { String.format(Locale.US, "%.2f", it) }
+/** "7.5 of 15.4 GB": one unit when both sides share it, else each its own. */
+internal fun formatUsed(used: Long, total: Long): String {
+    val u = formatBytes(used)
+    val t = formatBytes(total)
+    return if (u.substringAfter(' ') == t.substringAfter(' ')) "${u.substringBefore(' ')} of $t" else "$u of $t"
+}

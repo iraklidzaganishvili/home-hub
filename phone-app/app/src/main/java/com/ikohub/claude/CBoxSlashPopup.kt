@@ -1,6 +1,11 @@
 package com.ikohub.claude
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +39,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -57,7 +63,8 @@ private val MAX_HEIGHT = 300.dp
 
 /**
  * The list above the field while the user types "/…". Tap a row: run it (or put "/name " in the field when it needs an
- * argument); the ↖ button always puts it in the field.
+ * argument); a long-press always puts it in the field. R3 2.4: no per-row ↖ key any more (it read as clutter), the
+ * list opens scrolled to its top and starts again there as the query changes (prefix matches come first).
  */
 @Composable
 internal fun CBoxSlashPopup(commands: List<CBoxSlashCommand>, query: String, loading: Boolean, failed: Boolean,
@@ -87,7 +94,9 @@ internal fun CBoxSlashPopup(commands: List<CBoxSlashCommand>, query: String, loa
                 }
             }
         } else {
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = MAX_HEIGHT)) {
+            val list = rememberLazyListState()
+            LaunchedEffect(query) { list.scrollToItem(0) }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = MAX_HEIGHT), state = list) {
                 itemsIndexed(rows, key = { _, c -> c.name }) { i, c ->
                     SlashRow(c, onPick)
                     if (i < rows.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = 0.5.dp, color = TermColors.rule)
@@ -97,14 +106,18 @@ internal fun CBoxSlashPopup(commands: List<CBoxSlashCommand>, query: String, loa
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SlashRow(c: CBoxSlashCommand, onPick: (CBoxSlashCommand, Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         val hint = if (c.needsArgument) "Puts it in the message field" else "Runs it in this session"
         Column(Modifier.weight(1f).heightIn(min = ROW_HEIGHT)
-            .semantics(mergeDescendants = true) { contentDescription = CBoxSlash.speech(c); onClick(hint) { onPick(c, false); true } }
-            .clickable(role = Role.Button) { onPick(c, false) }
-            .padding(start = 16.dp, top = 6.dp, bottom = 6.dp), verticalArrangement = Arrangement.Center) {
+            .semantics(mergeDescendants = true) {
+                contentDescription = CBoxSlash.speech(c); onClick(hint) { onPick(c, false); true }
+                onLongClick("Put ${c.slash} in the message field") { onPick(c, true); true }
+            }
+            .combinedClickable(role = Role.Button, onLongClick = { onPick(c, true) }) { onPick(c, false) }
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 6.dp), verticalArrangement = Arrangement.Center) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(c.slash, style = Term.strong, color = TermColors.text, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                     modifier = Modifier.weight(1f, fill = false))
@@ -122,10 +135,6 @@ private fun SlashRow(c: CBoxSlashCommand, onPick: (CBoxSlashCommand, Boolean) ->
             if (c.description.isNotEmpty()) Text(c.description, style = Term.tiny, color = TermColors.dim, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
         }
-        Box(Modifier.width(44.dp).heightIn(min = ROW_HEIGHT).semantics { contentDescription = "Put ${c.slash} in the message field" }
-            .clickable(role = Role.Button) { onPick(c, true) }, contentAlignment = Alignment.Center) {
-            ArrowUpLeftGlyph(TermColors.dim, 13.dp)
-        }
     }
 }
 
@@ -140,19 +149,6 @@ private fun MenuGlyph(tint: Color, size: Dp) {
             val y = w * (0.12f + 0.19f * k)
             drawLine(tint, Offset(w * 0.26f, y), Offset(w * 0.74f, y), sw, StrokeCap.Round)
         }
-    }
-}
-
-/** arrow.up.left: "put it in the field". */
-@Composable
-private fun ArrowUpLeftGlyph(tint: Color, size: Dp) {
-    Canvas(Modifier.size(size)) {
-        val w = this.size.width
-        val sw = w * 0.13f
-        val tip = Offset(w * 0.18f, w * 0.18f)
-        drawLine(tint, Offset(w * 0.86f, w * 0.86f), tip, sw, StrokeCap.Round)
-        drawLine(tint, tip, Offset(w * 0.68f, w * 0.18f), sw, StrokeCap.Round)
-        drawLine(tint, tip, Offset(w * 0.18f, w * 0.68f), sw, StrokeCap.Round)
     }
 }
 
@@ -196,7 +192,7 @@ internal fun CBoxSlashMenuSheet(s: CBoxSession, picking: Boolean, slash: CBoxSla
                     Text(e, style = Term.small, color = Term.failed, modifier = Modifier.weight(1f))
                 }
             }
-            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).background(TermColors.raised, RoundedCornerShape(10.dp))
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp)).background(TermColors.raised)
                 .semantics { contentDescription = "Cancel (Esc), closes Claude's menu without choosing"; if (!canCancel) disabled() }
                 .clickable(enabled = canCancel, role = Role.Button) {
                     cancelling = true

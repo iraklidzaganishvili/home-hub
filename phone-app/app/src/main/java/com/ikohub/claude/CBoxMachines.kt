@@ -55,7 +55,8 @@ internal enum class CBoxMachine(val id: String, val label: String) {
 internal fun cboxMachineConfig(base: HubConfig, machine: CBoxMachine, laptopUrl: String = BuildConfig.CBOX_LAPTOP_URL): HubConfig =
     when (machine) {
         CBoxMachine.Pc -> base
-        CBoxMachine.Laptop -> base.copy(pc = laptopUrl)
+        // Its own single base (1.17.0: not pc's dual-boot pair).
+        CBoxMachine.Laptop -> HubConfig(base.hub, laptopUrl, base.token)
     }
 
 /** `GET /api/health`: `viewerAvailable` (old), plus 1.9.2's optional `machine` / `features` (null when absent). */
@@ -259,13 +260,13 @@ internal class CBoxRouter(
         machines.filter { m -> reach[m] is CBoxReach.Down && (m == CBoxMachine.Pc || laptopInUse) }
 
     /**
-     * Whether [sessionId]'s machine has [feature] (`computer`, `term`, ...). PC chats always keep the PC-only actions
-     * (pc's `computer` feature means computer sessions, not the viewer); other machines need it in their health
-     * `features` (unknown = no: laptop is cbox-only).
+     * Whether [sessionId]'s machine has [feature] (`computer`, `term`, ...). PC chats keep the PC-only actions the
+     * booted side of pc serves (1.17.0: Arch has `computer`, no `term`; unknown = yes, as before); other machines
+     * need it in their health `features` (unknown = no: laptop is cbox-only).
      */
     fun supports(sessionId: String, feature: String): Boolean {
         val m = machineOf(sessionId)
-        if (m == CBoxMachine.Pc) return true
+        if (m == CBoxMachine.Pc) return com.ikohub.PcHost.side.value?.has(feature) ?: true
         return (_reach.value[m] as? CBoxReach.Up)?.health?.features?.contains(feature) ?: false
     }
 
@@ -411,8 +412,11 @@ internal class CBoxRouter(
     override suspend fun resume(id: String) = on(id).resume(id)
     override suspend fun end(id: String) = on(id).end(id)
     override suspend fun commands(id: String, fresh: Boolean) = on(id).commands(id, fresh)
+    override suspend fun tool(id: String, toolId: String) = on(id).tool(id, toolId)
     /** "Open on PC" is the PC's viewer only. */
     override suspend fun viewerAvailable() = pc.viewerAvailable()
+    /** 1.10.1: the status line's numbers come from the PC (its Claude profiles hold the account's readings). */
+    override suspend fun usage() = pc.usage()
 
     // ---- events ----
 

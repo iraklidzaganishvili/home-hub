@@ -296,7 +296,7 @@ fn titles_map_three_of_three_like_on_pc() {
     assert_eq!(by[S24120].pane_id, Some(1));
     assert_eq!(by[S81152].pane_id, Some(2));
     assert_eq!(by[S30852].pane_id, Some(8));
-    assert_eq!(by[S30852].name, "Home Hub manual finish queue", "the LATEST ai-title");
+    assert_eq!(by[S30852].name, "Home Hub download queue", "the LATEST ai-title");
     assert_eq!(by[S30852].id, format!("pc-{S30852}"));
     assert_eq!(by[S30852].cwd, r"C:\Users\User\Desktop");
     assert_eq!(by[S30852].started_at, Some(1795405217356));
@@ -319,7 +319,7 @@ fn spinner_glyph_titles_also_map() {
     assert_eq!(wezpane::strip_glyph("Ä bc"), "Ä bc", "a letter is not a glyph");
     assert_eq!(wezpane::strip_glyph("- Foo"), "- Foo", "ASCII is not a glyph");
     let h = home();
-    let list = list_with_titles(&[(1, "⠂ Sam outfit recommendations"), (2, "✶ PHASE3-PACKAGE.md sync with v2"), (8, "Home Hub manual finish queue")]);
+    let list = list_with_titles(&[(1, "⠂ Sam outfit recommendations"), (2, "✶ PHASE3-PACKAGE.md sync with v2"), (8, "Home Hub download queue")]);
     let cli = FakeCli::new(&[sock(h.path(), "gui-sock-50084")], list);
     let got = run(h.path(), &[], &comp_procs(), &cli);
     assert!(got.iter().all(|c| c.attach == Attach::Ok), "{got:?}");
@@ -346,9 +346,9 @@ fn duplicate_titles_fall_back_to_the_last_prompt_on_screen() {
     let h = home();
     let t81 = h.path().join(".claude/projects/C--Users-User-Desktop").join(format!("{S81152}.jsonl"));
     let mut body = fs::read_to_string(&t81).unwrap();
-    body.push_str(&format!("{{\"type\":\"ai-title\",\"aiTitle\":\"Home Hub manual finish queue\",\"sessionId\":\"{S81152}\"}}\n"));
+    body.push_str(&format!("{{\"type\":\"ai-title\",\"aiTitle\":\"Home Hub download queue\",\"sessionId\":\"{S81152}\"}}\n"));
     fs::write(&t81, body).unwrap();
-    let list = list_with_titles(&[(1, "✳ Sam outfit recommendations"), (5, "✳ Home Hub manual finish queue"), (8, "✳ Home Hub manual finish queue")]);
+    let list = list_with_titles(&[(1, "✳ Sam outfit recommendations"), (5, "✳ Home Hub download queue"), (8, "✳ Home Hub download queue")]);
     let cli = FakeCli::new(&[sock(h.path(), "gui-sock-50084")], list);
     let got = run(h.path(), &[], &comp_procs(), &cli);
     let by: HashMap<&str, &discover::ComputerSession> = got.iter().map(|c| (c.session_id.as_str(), c)).collect();

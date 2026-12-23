@@ -330,6 +330,17 @@ class CBoxWireTest {
         assertEquals("C:\\Users\\User\\proj", s.cwd)
     }
 
+    /** 1.23.0: `can_end` and `tab_color` of a PC chat; absent or odd = not offered, no colour. */
+    @Test
+    fun computerSessionDecodesCanEndAndTabColor() {
+        fun of(extra: String) = CBoxJson.session(JSONObject("""{"id":"pc-a","source":"computer"$extra}"""))!!
+        val s = of(""","can_end":true,"tab_color":"#eb6f92"""" + "")
+        assertTrue(s.canEnd)
+        assertEquals(0xFFEB6F92L, s.tabColor)
+        assertFalse(of("").canEnd)
+        for (odd in listOf("null", "\"red\"", "\"#12345\"", "\"#12345g\"", "7")) assertNull(odd, of(""","tab_color":$odd""").tabColor)
+    }
+
     @Test
     fun computerSessionDecodesSourceCwdAndAttach() {
         val s = CBoxJson.session(JSONObject("""{"id":"pc-5f0c1e2a-0000-4000-8000-000000000001","title":"refactor auth",

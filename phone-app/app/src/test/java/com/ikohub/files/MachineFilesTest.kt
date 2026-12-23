@@ -10,11 +10,6 @@ import org.junit.Test
 class MachineFilesTest {
     private val config = HubConfig("http://100.64.0.10:8790", "http://100.64.0.20:8791", "test-token")
 
-    @Test fun piLabelNamesOnlyTheExposedRoots() {
-        // The ika root was removed (unreadable and empty); the picker must not promise it.
-        assertEquals("public · Home Hub drop", FileMachine.Pi.shares)
-    }
-
     @Test fun uploadsWaitLongerThanTheServerAndRetryOnlyIdempotently() {
         // hub-api: up to 120 s to sync + 25 s for the reply.
         assertTrue(com.ikohub.HubApi.UPLOAD_READ_TIMEOUT_S > 120 + 25)
@@ -142,8 +137,23 @@ class MachineFilesTest {
         assertEquals("Sonnet took too long; try again or browse.",
             filesErrorMessage(FileMachine.Pi, 504, """{"error":"Sonnet took too long; try again or browse"}"""))
         assertEquals("The file is too large (2 GB max).", filesErrorMessage(FileMachine.Pi, 413, null))
-        // pc keeps the PC agent's wording.
-        assertEquals("Windows denied access to this item.", filesErrorMessage(FileMachine.Pc, 403, null))
+        assertEquals("pc denied access to this item.", filesErrorMessage(FileMachine.Pc, 403, null))
+    }
+
+    @Test fun aServerSentenceIsShownForEveryMachineAndNeverABareCode() {
+        for ((code, said) in listOf(503 to "The PC is off or asleep. Wake it and try again.",
+            501 to "The PC's agent needs an update before it can look for files.",
+            502 to "The PC answered, but could not list its files. Try again in a moment.")) {
+            assertEquals(said, filesErrorMessage(FileMachine.Pc, code, JSONObject().put("error", said).toString()))
+        }
+        assertEquals("Sonnet could not run.", filesErrorMessage(FileMachine.Pi, 502, """{"error":"Sonnet could not run"}"""))
+        assertEquals("pi took too long to answer.", filesErrorMessage(FileMachine.Pi, 504, """{"error":"the machine took too long to answer"}"""))
+        for (machine in FileMachine.entries) for (code in listOf(400, 403, 404, 409, 413, 418, 500, 501, 502, 503, 504)) {
+            for (body in listOf(null, "", "<html><h1>$code Bad</h1></html>", """{"error":"not_found","message":"No such session"}""")) {
+                val shown = filesErrorMessage(machine, code, body)
+                assertFalse(shown, shown.contains("$code") || shown.contains("HTTP") || shown.contains("not_found") && code != 400)
+            }
+        }
     }
 
     @Test fun machinesAndTransferKeys() {
@@ -153,10 +163,57 @@ class MachineFilesTest {
         assertNotEquals(transferKey(FileMachine.Laptop, "/a"), transferKey(FileMachine.Pi, "/a"))
     }
 
-    @Test fun sizesAndParents() {
+    @Test fun sizes() {
         assertEquals("1.5 KB", formatSize(1536).replace(',', '.'))
+        assertEquals("30 MB", formatSize(30L * 1024 * 1024))
         assertEquals("Size unknown", formatSize(null))
-        assertEquals("/mnt/storage/public", parentOf("/mnt/storage/public/a.jpg"))
-        assertEquals("""C:\Users\x""", parentOf("""C:\Users\x\a.jpg"""))
     }
+
+    @Test fun upAndTheBreadcrumbWorkForWindowsAndLinuxPaths() {
+        assertEquals("/mnt/storage/public", parentOf("/mnt/storage/public/a.jpg"))
+        assertEquals("/", parentOf("/etc"))
+        assertEquals("""C:\Users\x""", parentOf("""C:\Users\x\a.jpg"""))
+        assertEquals("""C:\""", parentOf("""C:\a.jpg"""))
+        val arch = listOf(root("Downloads", "/home/user/Downloads"), root("Root", "/", drive = true))
+        assertEquals(listOf("Downloads" to "/home/user/Downloads", "taxes" to "/home/user/Downloads/taxes", "2026" to "/home/user/Downloads/taxes/2026"),
+            trailOf(arch, "/home/user/Downloads/taxes/2026").map { it.name to it.path })
+        // Not inside "Downloads" only because the names begin alike.
+        assertEquals(listOf("Root" to "/", "home" to "/home", "user" to "/home/user", "Downloads2" to "/home/user/Downloads2"),
+            trailOf(arch, "/home/user/Downloads2").map { it.name to it.path })
+        assertEquals(listOf("Root"), trailOf(arch, "/").map { it.name })
+        val windows = listOf(root("Pictures", """C:\Users\x\Pictures"""), root("Local disk (C:)", """C:\""", drive = true))
+        assertEquals(listOf("Pictures" to """C:\Users\x\Pictures""", "Trip" to """C:\users\X\Pictures\Trip""".replace("users", "Users").replace("X", "x")),
+            trailOf(windows, """C:\Users\x\Pictures\Trip""").map { it.name to it.path })
+        assertEquals(listOf("Local disk (C:)" to """C:\""", "Games" to """C:\Games"""), trailOf(windows, """C:\Games""").map { it.name to it.path })
+    }
+
+    @Test fun backGoesUpOneFolderAndThenToThePlaces() {
+        val browser = FilesBrowser(MachineFiles(config, FileMachine.Pc), FilesLook())
+        browser.home = Home(listOf(root("Downloads", "/home/user/Downloads")))
+        browser.open("/home/user/Downloads/taxes/2026")   // nothing loaded: the path alone must do
+        browser.up(); assertEquals("/home/user/Downloads/taxes", browser.location)
+        browser.up(); assertEquals("/home/user/Downloads", browser.location)
+        browser.up(); assertNull(browser.location)
+    }
+
+    @Test fun foldersStayFirstInEverySort() {
+        fun file(name: String, size: Long, at: Long, dir: Boolean = false) = com.ikohub.PcEntry(name, "/r/$name", size, at, dir, if (dir) "dir" else "file", false)
+        val entries = listOf(file("b.txt", 5, 30), file("A.txt", 9, 10), file("old", 0, 1, true), file("new", 0, 50, true))
+        fun names(sort: FileSort) = sortEntries(entries, sort).map { it.name }
+        assertEquals(listOf("new", "old", "b.txt", "A.txt"), names(FileSort.Newest))
+        assertEquals(listOf("new", "old", "A.txt", "b.txt"), names(FileSort.Name))
+        assertEquals(listOf("new", "old", "A.txt", "b.txt"), names(FileSort.Largest))
+    }
+
+    @Test fun theStripKeepsAProblemUntilSeenAndLetsGoodNewsGo() {
+        val bad = com.ikohub.Transfer(2, "b.jpg", "Can't reach pc.", up = true, running = false, error = true)
+        val good = com.ikohub.Transfer(3, "c.jpg", "Sent to pc", up = true, running = false)
+        val moving = com.ikohub.Transfer(1, "a.jpg", "Sending to pc", up = true, done = 25, total = 100)
+        assertEquals(0.25f, stripOf(listOf(good, bad, moving), 0)!!.share)
+        assertEquals(2L, stripOf(listOf(good, bad), 0)!!.retry)
+        assertNull(stripOf(listOf(good, bad), 3))
+        assertNull(stripOf(listOf(bad.copy(error = false, canceled = true)), 0))
+    }
+
+    private fun root(name: String, path: String, drive: Boolean = false) = com.ikohub.PcRoot(name, path, drive, null, null)
 }

@@ -8,6 +8,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -41,7 +43,8 @@ class ClaudeBoxRobustnessUiTest : CBoxUiTestBase() {
         val tester = launchRestorable()
         selectTab("two")
         type("half typed")
-        clickDesc("Agent tree")
+        clickDesc("More")
+        click("Agents")
         text("No agents in this chat yet").assertIsDisplayed()
         tester.emulateSavedInstanceStateRestore()
         idle()
@@ -148,8 +151,8 @@ class ClaudeBoxRobustnessUiTest : CBoxUiTestBase() {
         fake.history["s2"] = emptyList()
         launch()
         assertEquals(listOf("s1", "s2"), fake.sessions.keys.toList())
-        // reference app draws no per-message tool lines; the empty streaming reply shows typing dots.
-        rule.onNodeWithContentDescription("Claude is typing").assertExists()
+        // R1 1.1: the empty streaming reply shows its one readable tool line as a row (junk entries dropped).
+        rule.onAllNodesWithContentDescription("Read", substring = true, useUnmergedTree = true).onFirst().assertExists()
         selectTab("Claude 2") // second session with no cwd/title
         // A prompt with junk options never draws a label-less option (no card here: the state isn't waiting).
         text("orphan").assertDoesNotExist()

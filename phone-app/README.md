@@ -1,59 +1,51 @@
 # Home Hub (Android app)
 
-An Android app (Kotlin, Jetpack Compose) for using my home machines from my phone. It talks to
-`pc-agent` (see `../pc-agent`) on a Windows PC, and to the laptop agent on Linux.
+Kotlin and Jetpack Compose. It talks to `pc-agent` (see `../pc-agent`) on the PC, and to a home server.
 
 ## Tabs
 
-- **Claude**: chat with Claude Code sessions running on the PC or the laptop. Start a new session in a
-  chosen folder and model, see the transcript stream in, answer permission prompts and menus as buttons,
-  use "/" commands, attach files and photos, follow the live sub-agent tree, and open a raw terminal
-  view of the session. Charts, Mermaid diagrams and small HTML visuals in replies render inline in a
-  locked-down WebView.
-- **Control**: the PC's screen (H.264 or JPEG stream) with touch-to-mouse, a trackpad mode and a
-  keyboard; sleep, restart and wake.
-- **Files**: browse the PC's folders, download files, and send files to the PC (also from Android's
-  share sheet).
-- **Machines**: status of each machine (CPU, memory, GPU, disks, network, services) and terminals.
+- **Agenda**: calendar and to-dos in one list, with a week strip and a month view. Deadlines found in emails show up as suggestions with "Add" and "Not needed". Reminders, a morning summary and a home screen widget.
+- **Mail**: every email in one searchable list, with a summary and a deadline from the labeler in `../server/email`. What needs an answer comes first.
+- **Files**: browse and search the PC (read only), and send files both ways, also from Android's share sheet.
+- **Machines**: the state of each computer, terminals, power, system updates, and remote control of the PC's screen with touch, mouse and keyboard.
+- **Claude**: chat with Claude Code sessions running on the PC. Start one in a chosen folder, watch it work, answer its questions as cards, attach files, dictate. Charts and diagrams in replies are drawn in a locked-down WebView.
 
 ## How it connects
 
-- All traffic goes over a Tailscale tailnet. Plain HTTP is accepted only for Tailscale addresses;
-  anything else must be HTTPS (`baseUrl` in `Api.kt`).
-- Every request carries `Authorization: Bearer <token>`; the token is set in the app's Settings.
-- The PC URL points at pc-agent. The home server URL points at a small separate service (not included
-  here) that serves the machines list, Wake-on-LAN, files on the Linux machines, and app updates.
+- Everything goes over a Tailscale network. Plain HTTP is accepted only for Tailscale addresses, anything else must be HTTPS (`baseUrl` in `Api.kt`).
+- Every request carries `Authorization: Bearer <token>`. The token is set in the app's Settings.
+- The home server's API is not part of this copy. Without it the Agenda and Mail tabs have nothing to show.
+- There is no push provider. With "Live alerts" on, the app listens on the phone's own Tailscale address and the server wakes it when something is new (`notify/PhoneWake.kt`).
 
 ## Main code
 
-- `MainActivity.kt`: tabs, settings, shared-file intake.
-- `claude/`: the Claude tab. `CBoxApi.kt` and `CBoxWire.kt` (REST and SSE client), `CBoxStore.kt` (pure
-  reducer for sessions and messages), `ClaudeBoxModel.kt`, `ClaudeBoxScreen.kt` and `CBoxChat.kt` (UI),
-  `CBoxMachines.kt` (routes sessions to the PC or the laptop), `Markdown.kt`, `viz/` (inline charts).
-- `ControlScreen.kt`, `ControlConnection.kt`, `control/`: remote screen, H.264 decoding, input.
-- `FilesScreen.kt`, `files/`: file browsing and transfers.
-- `machines/`, `term/`: machine status and terminal tabs.
-- `termux-terminal/`: the Termux terminal emulator and view, vendored under Apache-2.0 (see its
-  `LICENSE` and `NOTICE.md`), patched so a session's process runs on the remote machine.
+All under `app/src/main/java/com/ikohub/`:
+
+- `MainActivity.kt`, `HubNav.kt`: the frame and the list of tabs. `ui/kit/`: the shared design.
+- `agenda/`: `AgendaStore.kt` (the phone's own copy, and changes made offline), `AgendaAlarms.kt` (which reminder rings when), `AgendaNotify.kt`, `AgendaWidget.kt`, and the screens.
+- `mail/`: list, reader and notifications.
+- `voice/`: `LocalWhisper.kt` (speech to text on the NPU), `Endpointer.kt` (when the speaker is done), `Vocab.kt` (the word list). The native side is in `native/whisper/`.
+- `claude/`: `CBoxApi.kt` and `CBoxWire.kt` (REST and SSE client), `CBoxStore.kt` (reducer for sessions and messages), `ClaudeBoxModel.kt`, `ClaudeBoxScreen.kt`, `CBoxChat.kt`, `viz/` (inline charts).
+- `control/`, `ControlScreen.kt`: remote screen, H.264 decoding, input. `files/`, `machines/`, `term/`: the other tabs.
+- `termux-terminal/` (next to `app/`): the Termux terminal emulator and view, vendored under Apache-2.0 (see its `LICENSE` and `NOTICE.md`), patched so a session's process runs on the remote machine.
 
 ## Build
 
-Requires JDK 17 or newer and the Android SDK (compileSdk 37).
+Needs JDK 17 or newer and the Android SDK (compileSdk 37).
 
-```
+```bash
 cd phone-app
+cp local.properties.example local.properties   # SDK path, addresses, token
 ./gradlew :app:assembleDebug
 ./gradlew :app:testDebugUnitTest
 ```
 
-Endpoints and the token can be preset in `phone-app/local.properties`:
+Tests run on the JVM with Robolectric, including the Compose UI tests.
 
-```
-hub.url=https://...
-pc.url=http://<pc tailscale ip>:8791
-cbox.laptop.url=http://<laptop tailscale ip>:8793
-api.token=...
+Speech to text needs the native libraries, which are not in the repository:
+
+```bash
+native/whisper/build.sh   # needs podman or docker
 ```
 
-Without them the app starts with placeholder URLs and an empty token; set them in Settings.
-Unit tests run on the JVM with Robolectric, including Compose UI tests.
+The script takes a pinned whisper.cpp, applies the two patches and builds it with Qualcomm's toolchain image. Without the libraries the app still builds, and the microphone uses Google's recognizer. The NPU path was tested on a Galaxy S24 with a Snapdragon chip.

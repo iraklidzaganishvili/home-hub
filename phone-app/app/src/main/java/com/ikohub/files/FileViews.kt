@@ -3,86 +3,73 @@ package com.ikohub.files
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.LruCache
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.ikohub.After
 import com.ikohub.PcCrumb
-import com.ikohub.ui.HubIcon
-import com.ikohub.ui.HubIconView
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.testTag
 import com.ikohub.PcEntry
-import com.ikohub.PcRoot
 import com.ikohub.attempt
 import com.ikohub.bodyOrThrow
+import com.ikohub.ui.kit.*
 import java.io.IOException
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-
-internal fun formatSize(bytes: Long?): String {
-    if (bytes == null || bytes < 0) return "Size unknown"
-    if (bytes < 1024) return "$bytes B"
-    val units = listOf("KB", "MB", "GB", "TB")
-    var scaled = bytes / 1024.0
-    var unit = 0
-    while (unit < units.lastIndex && scaled >= 1024) {
-        scaled /= 1024
-        unit++
-    }
-    return String.format(Locale.getDefault(), "%.1f %s", scaled, units[unit])
-}
-
-private val fileDateFormat = DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a").withZone(ZoneId.systemDefault())
-
-internal fun fileDate(value: String): String? = attempt {
-    val instant = value.toLongOrNull()?.let {
-        if (it >= 100_000_000_000L) Instant.ofEpochMilli(it) else Instant.ofEpochSecond(it)
-    } ?: Instant.parse(value)
-    fileDateFormat.format(instant)
-}.getOrNull()
-
-internal fun entryDetails(entry: PcEntry): String = listOfNotNull(
-    if (entry.isDir) null else formatSize(entry.size),
-    entry.modified?.let { fileDate(it.toString()) }
-).joinToString(" · ")
-
-internal fun parentOf(path: String): String = path.trimEnd('\\', '/').substringBeforeLast('\\').substringBeforeLast('/')
-
-@Composable
-internal fun FileError(message: String) {
-    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-}
 
 /** `ver` (server: device + inode + size + ns times) changes when a file is replaced even
  *  with the same size and mtime. */
@@ -107,6 +94,7 @@ internal object Thumbs {
 
     fun key(machine: FileMachine, entry: PcEntry, edge: Int) = thumbKey(machine, entry, edge, generation)
     fun cached(key: String): ImageBitmap? = cache.get(key)
+    internal fun put(key: String, image: ImageBitmap) { cache.put(key, image) }
     /** Pull-to-refresh: forget every thumbnail and failure, so all of them reload. */
     fun clear() {
         cache.evictAll()
@@ -139,91 +127,78 @@ internal object Thumbs {
     }
 }
 
+// ---------------------------------------------------------------- the breadcrumb line
+
 @Composable
-internal fun BrowserBar(home: String, crumbs: List<PcCrumb>, atRoots: Boolean, grid: Boolean,
-    onCrumb: (String?) -> Unit, onToggleGrid: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically) {
-            Crumb(home, current = atRoots) { onCrumb(null) }
-            for ((index, crumb) in crumbs.withIndex()) {
-                HubIconView(HubIcon.ChevronRight, MaterialTheme.colorScheme.onSurfaceVariant, 18.dp)
-                Crumb(crumb.name, current = index == crumbs.lastIndex) { onCrumb(crumb.path) }
+internal fun CrumbBar(crumbs: List<PcCrumb>, look: FilesLook, home: String, onCrumb: (String?) -> Unit) {
+    val scroll = rememberScrollState()
+    // A deep path shows its end: where he is.
+    LaunchedEffect(crumbs) { snapshotFlow { scroll.maxValue }.collect { if (it != Int.MAX_VALUE) scroll.animateScrollTo(it) } }
+    Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
+            HubIconButton(Glyphs.Home, "All places on $home") { onCrumb(null) }
+            crumbs.forEachIndexed { index, crumb ->
+                Glyph(Glyphs.Chevron, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), 14.dp)
+                val here = index == crumbs.lastIndex
+                Text(crumb.name, Modifier.clip(HubShape.pill).clickable(!here, role = Role.Button) { onCrumb(crumb.path) }
+                    .padding(horizontal = 8.dp, vertical = 13.dp), style = MaterialTheme.typography.titleSmall, maxLines = 1,
+                    color = if (here) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        if (!atRoots) TextButton(onClick = onToggleGrid) { Text(if (grid) "List" else "Grid") }
-    }
-}
-
-@Composable
-private fun Crumb(name: String, current: Boolean, onClick: () -> Unit) {
-    Text(name, maxLines = 1,
-        style = MaterialTheme.typography.titleMedium.copy(fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal),
-        color = if (current) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
-        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = !current, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 6.dp))
-}
-
-@Composable
-internal fun RootCard(root: PcRoot, onClick: () -> Unit) {
-    Card(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            FileGlyph(if (root.drive) "drive" else "dir", "", 44.dp)
-            Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(root.name, style = MaterialTheme.typography.titleSmall)
-                val free = root.free
-                val total = root.total
-                if (free != null && total != null && total > 0) {
-                    LinearProgressIndicator(
-                        progress = { ((total - free).toDouble() / total).coerceIn(0.0, 1.0).toFloat() },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text("${formatSize(free)} free of ${formatSize(total)}", style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else Text(root.path, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        var menu by remember { mutableStateOf(false) }
+        Box {
+            HubIconButton(Glyphs.Sort, "Sort: ${look.sort.label}") { menu = true }
+            DropdownMenu(menu, { menu = false }, shape = HubShape.card, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                for (sort in FileSort.entries) DropdownMenuItem({ Text(sort.label, style = MaterialTheme.typography.bodyLarge) }, { look.sort = sort; menu = false },
+                    trailingIcon = if (sort == look.sort) { { Glyph(Glyphs.Tick, MaterialTheme.colorScheme.primary, 18.dp) } } else null)
             }
-            HubIconView(HubIcon.ChevronRight, MaterialTheme.colorScheme.onSurfaceVariant, 24.dp,
-                Modifier.padding(start = 8.dp))
         }
+        HubIconButton(if (look.grid) Glyphs.List else Glyphs.Grid, if (look.grid) "Show as a list" else "Show as a grid") { look.grid = !look.grid }
     }
 }
 
+// ---------------------------------------------------------------- rows and tiles
+
+/** This tab's list row: [HubRow] with a bigger picture, and a long name keeps its end (the number, the extension). */
 @Composable
-internal fun EntryRow(files: MachineFiles, entry: PcEntry, showParent: Boolean, why: String? = null, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick)
-        .padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        EntryThumb(files, entry, 48.dp, 128)
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(entry.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val details = entryDetails(entry)
-            if (details.isNotEmpty()) Text(details, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (showParent) Text(parentOf(entry.path), style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (!why.isNullOrBlank()) Text(why, style = MaterialTheme.typography.bodySmall,
-                fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.primary, maxLines = 2,
-                overflow = TextOverflow.Ellipsis)
+internal fun PictureRow(title: String, line: String, place: RowPlace, modifier: Modifier, onClick: () -> Unit, chevron: Boolean, lines: Int = 1,
+    picture: @Composable () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val rule = c.outlineVariant.copy(alpha = 0.55f)
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(place.top, place.top, place.bottom, place.bottom)).background(c.surfaceContainer)
+        .clickable(role = Role.Button, onClick = onClick)
+        .drawBehind { if (place == RowPlace.Middle || place == RowPlace.Last) drawLine(rule, Offset(68.dp.toPx(), 0f), Offset(size.width - 16.dp.toPx(), 0f), 1f) }
+        .heightIn(min = 62.dp).padding(start = 12.dp, end = HubSpace.l, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+        picture()
+        Column(Modifier.weight(1f).padding(start = HubSpace.m)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = c.onSurface, maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis)
+            if (line.isNotEmpty()) Text(line, Modifier.padding(top = 1.dp), style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant,
+                maxLines = lines, overflow = TextOverflow.Ellipsis)
         }
-        if (entry.isDir) HubIconView(HubIcon.ChevronRight, MaterialTheme.colorScheme.onSurfaceVariant, 24.dp,
-            Modifier.padding(horizontal = 8.dp).testTag("dir-chevron"))
+        if (chevron) Glyph(Glyphs.Chevron, c.onSurfaceVariant, 18.dp, Modifier.padding(start = HubSpace.s))
     }
 }
 
+/** A file or folder; [why] is Sonnet's reason, shown instead of size and age. */
 @Composable
-internal fun EntryTile(files: MachineFiles, entry: PcEntry, onClick: () -> Unit) {
-    Column(Modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick).padding(4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(1f)) {
-            EntryThumb(files, entry, maxWidth, 256)
-        }
-        Text(entry.name, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 4.dp).fillMaxWidth())
+internal fun EntryRow(files: MachineFiles, row: FileRow, place: RowPlace, modifier: Modifier = Modifier, why: String? = null, onClick: () -> Unit) =
+    PictureRow(row.entry.name, why?.ifBlank { null } ?: row.line, place, modifier, onClick, chevron = row.entry.isDir, lines = if (why.isNullOrBlank()) 1 else 2) {
+        EntryThumb(files, row.entry, 44.dp, 128)
+    }
+
+@Composable
+internal fun EntryTile(files: MachineFiles, entry: PcEntry, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Column(modifier.hubPress(HubShape.well, onClick = onClick)) {
+        EntryThumb(files, entry, null, 256)
+        Text(entry.name, Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 5.dp), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, textAlign = TextAlign.Center)
     }
 }
 
+/** The picture of an image, else its kind's icon. [size] null = a square as wide as its tile, with the extension under the icon. */
 @Composable
-private fun EntryThumb(files: MachineFiles, entry: PcEntry, size: Dp, edge: Int) {
+private fun EntryThumb(files: MachineFiles, entry: PcEntry, size: Dp?, edge: Int) {
     val key = Thumbs.key(files.machine, entry, edge)
     val bitmap by produceState(Thumbs.cached(key), files, key) {
         // produceState keeps its value across key changes: start each key from its own cache
@@ -232,33 +207,14 @@ private fun EntryThumb(files: MachineFiles, entry: PcEntry, size: Dp, edge: Int)
         if (value == null && entry.thumb) value = Thumbs.load(files, entry, edge)
     }
     val image = bitmap
-    if (image != null) Image(image, contentDescription = entry.name, contentScale = ContentScale.Crop,
-        modifier = Modifier.size(size).clip(RoundedCornerShape(if (size > 64.dp) 12.dp else 8.dp)))
-    else FileGlyph(entry.kind, entry.name.substringAfterLast('.', "").take(4), size)
-}
-
-@Composable
-internal fun FileGlyph(kind: String, extension: String, size: Dp) {
-    val scheme = MaterialTheme.colorScheme
-    val (background, foreground) = when (kind) {
-        "dir", "drive" -> scheme.primaryContainer to scheme.onPrimaryContainer
-        "image" -> scheme.tertiaryContainer to scheme.onTertiaryContainer
-        "video", "audio" -> scheme.secondaryContainer to scheme.onSecondaryContainer
-        "archive", "app" -> scheme.errorContainer to scheme.onErrorContainer
-        else -> scheme.surfaceVariant to scheme.onSurfaceVariant
-    }
-    Box(Modifier.size(size).clip(RoundedCornerShape(if (size > 64.dp) 14.dp else 10.dp)).background(background),
-        contentAlignment = Alignment.Center) {
-        when (kind) {
-            "dir" -> FolderShape(foreground, Modifier.fillMaxSize(0.56f))
-            "drive" -> DriveShape(foreground, Modifier.fillMaxSize(0.56f))
-            else -> {
-                // Sized from the box in dp, not sp: the label must fit the tile whatever the phone's font scale.
-                val label = extensionLabel(extension)
-                val fontSize = with(LocalDensity.current) { extensionTextSize(size, label.length).toSp() }
-                Text(label, color = foreground, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false,
-                    overflow = TextOverflow.Clip, fontSize = fontSize, lineHeight = fontSize)
-            }
+    val tone = if (entry.isDir) HubTone.Accent else HubTone.Neutral
+    val box = if (size != null) Modifier.size(size) else Modifier.fillMaxWidth().aspectRatio(1f)
+    Box(box.clip(HubShape.well).background(if (size == null) MaterialTheme.colorScheme.surfaceContainer else tone.well), contentAlignment = Alignment.Center) {
+        if (image != null) Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Glyph(kindGlyph(entry.kind, entry.name), tone.color, if (size != null) 22.dp else 32.dp)
+            if (size == null && !entry.isDir) Text(extensionLabel(extensionOf(entry.name)), Modifier.padding(top = 6.dp),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -267,60 +223,92 @@ internal fun FileGlyph(kind: String, extension: String, size: Dp) {
 internal fun extensionLabel(extension: String): String =
     extension.filter { it.isLetterOrDigit() && it.code < 128 }.take(4).uppercase(Locale.ROOT).ifEmpty { "FILE" }
 
-/** Label height for a file tile of [box]: about a quarter of it, shrunk for long labels so 4 letters fit. */
-internal fun extensionTextSize(box: Dp, chars: Int): Dp {
-    val byHeight = box.value * 0.26f
-    val byWidth = box.value * 0.78f / (chars.coerceAtLeast(1) * 0.68f)
-    return minOf(byHeight, byWidth, 22f).dp
+// ---------------------------------------------------------------- sheets
+
+/** Which bottom sheet is open over the tab. */
+internal sealed interface FilesSheet {
+    data object Send : FilesSheet
+    data object Transfers : FilesSheet
+    data class Detail(val row: FileRow, val why: String?) : FilesSheet
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) = ModalBottomSheet(onDismissRequest = onClose,
+    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow, content = content)
+
+@Composable
+internal fun SheetTitle(text: String, line: String? = null) {
+    Text(text, Modifier.padding(start = 4.dp).semantics { heading() }, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurface)
+    if (line != null) Text(line, Modifier.padding(top = 4.dp, start = 4.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-private fun FolderShape(color: Color, modifier: Modifier) {
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        val radius = CornerRadius(w * 0.08f)
-        drawRoundRect(color, Offset(0f, h * 0.14f), Size(w * 0.46f, h * 0.24f), radius)
-        drawRoundRect(color, Offset(0f, h * 0.26f), Size(w, h * 0.64f), radius)
-    }
-}
-
-@Composable
-private fun DriveShape(color: Color, modifier: Modifier) {
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        drawRoundRect(color, Offset(0f, h * 0.3f), Size(w, h * 0.42f), CornerRadius(w * 0.1f))
-        drawCircle(Color.White.copy(alpha = 0.7f), w * 0.05f, Offset(w * 0.8f, h * 0.51f))
-    }
-}
-
-@Composable
-internal fun FileSheet(files: MachineFiles, entry: PcEntry, why: String?, onSave: () -> Unit, onShare: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (entry.thumb) {
-            val key = Thumbs.key(files.machine, entry, 512)
-            val small = Thumbs.key(files.machine, entry, 256)
-            val preview by produceState(Thumbs.cached(key) ?: Thumbs.cached(small), files, key) {
-                value = Thumbs.cached(key) ?: Thumbs.cached(small)
-                Thumbs.load(files, entry, 512)?.let { value = it }
-            }
-            val image = preview
-            if (image != null) Image(image, contentDescription = entry.name, contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).clip(RoundedCornerShape(16.dp)))
-            else FileGlyph(entry.kind, entry.name.substringAfterLast('.', "").take(4), 96.dp)
-        } else FileGlyph(entry.kind, entry.name.substringAfterLast('.', "").take(4), 96.dp)
-        Text(entry.name, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        Text(entryDetails(entry), style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("${files.machine.label} · ${parentOf(entry.path)}", style = MaterialTheme.typography.bodySmall, maxLines = 2,
-            overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (!why.isNullOrBlank()) Text("Sonnet: $why", style = MaterialTheme.typography.bodySmall,
-            fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.primary)
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = onSave, modifier = Modifier.weight(1f)) { Text("Save to Downloads") }
-            OutlinedButton(onClick = onShare, modifier = Modifier.weight(1f)) { Text("Share") }
+internal fun SendSheet(machine: FileMachine, offline: Boolean, onClose: () -> Unit, onPhotos: () -> Unit, onFiles: () -> Unit) = Sheet(onClose) {
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = HubSpace.gutter).padding(bottom = HubSpace.l).navigationBarsPadding()) {
+        SheetTitle("Send to ${machine.label}", "Lands in ${machine.drop}. Nothing there is replaced. Up to 2 GB each.")
+        Spacer(Modifier.height(HubSpace.l))
+        if (offline) HubNotice("${machine.label} isn't answering. Sending works once it's back.", Modifier.padding(bottom = HubSpace.m), HubTone.Warn)
+        HubGroup {
+            HubRow("Photos and videos", place = RowPlace.First, onClick = onPhotos, leading = { HubTile(Glyphs.Image, HubTone.Accent) })
+            HubRow("Files", place = RowPlace.Last, onClick = onFiles, leading = { HubTile(Glyphs.File, HubTone.Accent) })
         }
+    }
+}
+
+/** Everything about one file, and the three things to do with it. */
+@Composable
+internal fun DetailSheet(browser: FilesBrowser, row: FileRow, why: String?, onClose: () -> Unit, onFolder: (String) -> Unit, onGet: (After) -> Unit) = Sheet(onClose) {
+    val entry = row.entry
+    val c = MaterialTheme.colorScheme
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = HubSpace.gutter).padding(bottom = HubSpace.l).navigationBarsPadding()) {
+        if (entry.thumb) Preview(browser.files, entry) else HubTile(kindGlyph(entry.kind, entry.name), size = 56.dp)
+        SelectionContainer { Text(entry.name, Modifier.padding(top = 14.dp, start = 4.dp, end = 4.dp), style = MaterialTheme.typography.titleLarge, color = c.onSurface) }
+        if (!why.isNullOrBlank()) Row(Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp)) {
+            Glyph(Glyphs.Sparkles, c.primary, 16.dp, Modifier.padding(top = 2.dp))
+            Text(why, Modifier.padding(start = HubSpace.s), style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(HubSpace.l))
+        HubGroup {
+            Fact("Size", formatSize(row.legacy?.size ?: entry.size))
+            entry.modified?.let { HubRule(Modifier.padding(horizontal = HubSpace.l)); Fact("Changed", fullDate(it)) }
+            HubRule(Modifier.padding(horizontal = HubSpace.l))
+            val folder = parentOf(entry.path)
+            val opens = row.legacy == null && folder != browser.location
+            Fact("Folder", if (row.legacy != null) "${browser.machine.drop} on ${browser.machine.label}"
+                else "${browser.machine.label} › ${placeWords(browser.home?.roots.orEmpty(), folder)}", if (opens) ({ onFolder(folder) }) else null)
+        }
+        Spacer(Modifier.height(HubSpace.l))
+        HubButton("Open", Modifier.fillMaxWidth(), icon = Glyphs.External) { onGet(After.Open) }
+        Row(Modifier.padding(top = HubSpace.s), horizontalArrangement = Arrangement.spacedBy(HubSpace.s)) {
+            HubButton("Save", Modifier.weight(1f), HubButtonKind.Tonal, Glyphs.Download) { onGet(After.Nothing) }
+            HubButton("Share", Modifier.weight(1f), HubButtonKind.Tonal, Glyphs.Share) { onGet(After.Share) }
+        }
+        Text("All three keep a copy in the phone's Downloads.", Modifier.fillMaxWidth().padding(top = 10.dp), style = MaterialTheme.typography.bodySmall,
+            color = c.onSurfaceVariant, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+private fun Fact(name: String, value: String, onClick: (() -> Unit)? = null) {
+    val c = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().let { if (onClick != null) it.clickable(role = Role.Button, onClick = onClick) else it }.heightIn(min = 48.dp)
+        .padding(horizontal = HubSpace.l, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.width(76.dp), style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
+        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = if (onClick != null) c.primary else c.onSurface)
+        if (onClick != null) Glyph(Glyphs.Chevron, c.primary, 16.dp, Modifier.padding(start = HubSpace.s))
+    }
+}
+
+/** A fixed frame, so nothing jumps when the picture comes; the row's small one stands in until then. */
+@Composable
+private fun Preview(files: MachineFiles, entry: PcEntry) {
+    val key = Thumbs.key(files.machine, entry, 512)
+    val small = listOf(256, 128).firstNotNullOfOrNull { Thumbs.cached(Thumbs.key(files.machine, entry, it)) }
+    val image by produceState(Thumbs.cached(key) ?: small, key) { Thumbs.load(files, entry, 512)?.let { value = it } }
+    Box(Modifier.fillMaxWidth().height(260.dp).clip(HubShape.card).background(MaterialTheme.colorScheme.surfaceContainer), contentAlignment = Alignment.Center) {
+        val shown = image
+        if (shown != null) Image(shown, "Preview of ${entry.name}", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        else Glyph(Glyphs.Image, MaterialTheme.colorScheme.onSurfaceVariant, 32.dp)
     }
 }

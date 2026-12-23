@@ -1,0 +1,16 @@
+{
+  "name": "home-hub-email",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun run main.ts",
+    "test": "bun test && cd mail && python3 -m unittest"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.2.128",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

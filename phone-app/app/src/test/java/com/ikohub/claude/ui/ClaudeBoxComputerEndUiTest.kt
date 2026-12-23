@@ -41,8 +41,7 @@ class ClaudeBoxComputerEndUiTest : CBoxUiTestBase() {
         openSessions()
         assertEquals(0, rule.onAllNodes(androidx.compose.ui.test.hasText("pc chat") and
             androidx.compose.ui.test.hasTestTag(com.ikohub.claude.CBOX_SESSION_ROW)).fetchSemanticsNodes().size)
-        text(com.ikohub.claude.NO_COMPUTER_SESSIONS).assertExists()
-        clickDesc("Close")
+        closeSessions()
         tab("one").assertExists()
         text("phone chat").assertExists()
     }
@@ -56,7 +55,7 @@ class ClaudeBoxComputerEndUiTest : CBoxUiTestBase() {
         openSessions()
         sessionRow("pc live").assertExists()
         assertEquals(0, count("pc ended"))
-        clickDesc("Close")
+        closeSessions()
         sessionMenu("History")
         assertEquals(0, count("pc ended"))
     }

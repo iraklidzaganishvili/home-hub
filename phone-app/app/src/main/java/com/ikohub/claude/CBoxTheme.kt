@@ -11,6 +11,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.ikohub.ui.kit.HubShape
+import com.ikohub.ui.kit.HubSpace
 
 /**
  * The Claude box's look, built on Home Hub's warm dark scheme (MainActivity `HubColors`): the peach primary is
@@ -44,6 +46,48 @@ internal object Term {
     val code = body.copy(fontFamily = mono)
     val codeSmall = small.copy(fontFamily = mono)
     val codeTiny = tiny.copy(fontFamily = mono)
+
+    // ---- R1 type scale (plan B): Title 17/24 · Body 14/20 ([body]) · Mono 12.5/18 · Label 12.5/16 · Micro 11/14 ----
+    /** Top bar, sheet titles. */
+    val title17 = TextStyle(fontFamily = face, fontSize = 17.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+    /** Tool arguments, code, diffs, output. */
+    val mono125 = TextStyle(fontFamily = mono, fontSize = 12.5.sp, lineHeight = 18.sp)
+    /** Tool names, keys, meta. */
+    val label = TextStyle(fontFamily = face, fontSize = 12.5.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
+    /** Badges only: never the sole carrier of information. */
+    val micro = TextStyle(fontFamily = face, fontSize = 11.sp, lineHeight = 14.sp)
+
+    /** Diff `+` text / well and `-` text / well (plan B colour roles: ok and failed, wells at 12 %). */
+    val diffAdd = ok
+    val diffAddWell = ok.copy(alpha = 0.12f)
+    val diffDel = failed.copy(alpha = 0.85f)
+    val diffDelWell = failed.copy(alpha = 0.12f)
+}
+
+/**
+ * R1 radius scale (plan B): 6 inline code and small chips · 12 wells (code, table, output, diff, image, menus) ·
+ * 20 cards, bubbles, sheets, the status strip · pill for pills, buttons and the composer. Nothing else.
+ */
+internal object CBoxShape {
+    val small = HubShape.small
+    val well = HubShape.well
+    val card = HubShape.card
+    val pill = HubShape.pill
+}
+
+/**
+ * R1 spacing (plan B): 4 / 8 / 12 / 16 / 24 / 32. Inside a turn 8 (tool rows 4 apart); paragraphs 12; turn to turn
+ * 24; round divider 32; screen gutter 16. [touch]: every key's least hit box.
+ */
+internal object CBoxSpace {
+    val xs = HubSpace.xs
+    val s = HubSpace.s
+    val m = HubSpace.m
+    val l = HubSpace.l
+    val xl = HubSpace.xl
+    val xxl = HubSpace.xxl
+    val gutter = HubSpace.gutter
+    val touch = HubSpace.touch
 }
 
 internal object TermColors {
@@ -217,15 +261,19 @@ internal fun statusDetail(s: CBoxSession): String = buildList {
 // ---- 1.6.4 shell: reference app CBoxRootView / CBoxTabStrip / CBoxChatView rules ----
 
 /** The no-tabs screen (reference app "No tabs open"; its console clause dropped with the consoles in 1.6.4). */
-internal const val NO_TABS_TITLE = "No tabs open"
+internal const val NO_TABS_TITLE = "No chats open"
 internal const val NO_TABS_DETAIL = "Start Claude in a folder on pc."
 
 /** the reference app's End session message, with the PC in place of the reference app. */
 internal fun endSessionMessage(cwd: String) =
-    "Stops Claude in ${shortCwd(cwd)} and closes its tab here and on the PC. The chat stays in History."
+    "Stops Claude in ${shortCwd(cwd)} and closes its tab on the PC. The chat stays in History."
 
 /** reference app CBoxMenu.canClose: Close while live, and Close again while a close couldn't be confirmed (`closing`). */
 internal fun cboxCanClose(s: CBoxSession) = s.state.isLive
+/** End chat: every phone chat, and a PC chat whose tab the PC can close. */
+internal fun cboxCanEnd(s: CBoxSession) = !s.isComputer || (s.canEnd && !s.isEndedComputer)
+/** The colour of a PC chat's kitty tab, as the PC's top bar shows it (null = none). */
+internal fun cboxTabColor(s: CBoxSession): Color? = s.tabColor?.let { Color(it) }
 /** reference app CBoxMenu.canResume: a stopped chat that isn't handed off. */
 internal fun cboxCanResume(s: CBoxSession) = s.state == CBoxState.Stopped && !s.handedOff
 
@@ -241,6 +289,35 @@ internal fun effortShort(effort: String): String = when (val e = effort.trim().l
     "xhigh" -> "xh"
     "max" -> "max"
     else -> e.take(3)
+}
+
+/**
+ * In words for the status strip and ⋮ (plan 1.4: `opus/h` was jargon): "Opus 5.6 · high", "Sonnet", "medium". A full
+ * model id ("claude-opus-5-6") and the status line's name ("Opus 5.6") keep their version (12-22, the user), an alias has none.
+ */
+internal fun modelEffortWords(model: String, effort: String): String {
+    val m = model.trim().lowercase()
+    val name = MODEL_NAME.find(m)?.let { r ->
+        val (family, major, minor) = r.destructured
+        family.replaceFirstChar(Char::uppercase) + if (major.isEmpty()) "" else " $major" + if (minor.isEmpty()) "" else ".$minor"
+    } ?: model.trim().replaceFirstChar(Char::uppercase)
+    val e = when (val x = effort.trim().lowercase()) { "med" -> "medium"; else -> x }
+    return listOf(name, e).filter(String::isNotEmpty).joinToString(" · ")
+}
+
+/** Family and version in "claude-opus-5-6[1m]", "Opus 5.6", "opus"; a date after the version is not one. */
+private val MODEL_NAME = Regex("""(opus|sonnet|haiku|fable)(?:[- ](\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?)?""")
+
+/** The model this chat runs on: what its status line says (it follows a switch), else what it was started with. */
+internal fun modelOf(s: CBoxSession, diag: CBoxDiag?): String = diag?.model?.takeIf(String::isNotBlank) ?: s.model
+
+/** Why the session sheet can't change the model now, or null. A PC chat gets no typed commands from the phone. */
+internal fun modelChangeNote(s: CBoxSession, block: String?): String? = when {
+    s.isComputer -> "Change it on the PC with /model"
+    s.isReadOnly -> "Read-only here"
+    cboxPhase(s) == CBoxPhase.Stopped -> "Send a message first: this chat is stopped"
+    cboxPhase(s) != CBoxPhase.Idle -> "You can change it when Claude is done"
+    else -> block
 }
 
 /** reference app CBoxEffort.meta: "opus/m", "opus" or "m". */

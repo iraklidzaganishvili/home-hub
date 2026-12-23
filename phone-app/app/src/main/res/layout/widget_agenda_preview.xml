@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the widget picker shows: the widget on a normal day. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/agenda_widget_bg"
+    android:clipToOutline="true"
+    android:orientation="vertical"
+    android:paddingBottom="6dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:orientation="horizontal">
+
+        <TextView
+            style="@style/AgendaWidgetDate"
+            android:text="Thu, Jan 14" />
+
+        <ImageView
+            android:layout_width="52dp"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no"
+            android:scaleType="center"
+            android:src="@drawable/agenda_widget_add" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <LinearLayout style="@style/AgendaWidgetRow">
+
+            <ImageView
+                android:layout_width="48dp"
+                android:layout_height="24dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/agenda_widget_ring_off"
+                android:tint="#FF7A6B" />
+
+            <TextView
+                style="@style/AgendaWidgetTitle"
+                android:text="Confirm I Am Here" />
+
+            <TextView
+                style="@style/AgendaWidgetQuiet"
+                android:text="Last day"
+                android:textColor="#FF7A6B" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/AgendaWidgetRow">
+
+            <TextView
+                style="@style/AgendaWidgetQuiet"
+                android:layout_width="64dp"
+                android:layout_marginStart="16dp"
+                android:text="1:00 PM" />
+
+            <ImageView
+                style="@style/AgendaWidgetBar" />
+
+            <TextView
+                style="@style/AgendaWidgetTitle"
+                android:text="CS 1802" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/AgendaWidgetRow">
+
+            <TextView
+                style="@style/AgendaWidgetQuiet"
+                android:layout_width="64dp"
+                android:layout_marginStart="16dp"
+                android:text="2:50 PM" />
+
+            <ImageView
+                style="@style/AgendaWidgetBar" />
+
+            <TextView
+                style="@style/AgendaWidgetTitle"
+                android:text="CS 3100" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/AgendaWidgetRow">
+
+            <TextView
+                style="@style/AgendaWidgetQuiet"
+                android:layout_width="64dp"
+                android:layout_marginStart="16dp"
+                android:text="Fri" />
+
+            <ImageView
+                style="@style/AgendaWidgetBar"
+                android:visibility="invisible" />
+
+            <TextView
+                style="@style/AgendaWidgetTitle"
+                android:text="Waive NUSHP health plan" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

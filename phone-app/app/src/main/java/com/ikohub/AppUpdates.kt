@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.util.Log
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -45,6 +46,9 @@ internal data class AppRelease(
     }
 }
 
+/** The file that came is not the update that was announced; the message is shown as it is. */
+internal class BadUpdate(message: String) : IOException(message)
+
 internal fun copyVerifiedApk(
     input: InputStream,
     output: OutputStream,
@@ -57,16 +61,16 @@ internal fun copyVerifiedApk(
     while (true) {
         val count = input.read(buffer)
         if (count == -1) break
-        if (count > release.size - copied) throw IOException("The update has the wrong size.")
+        if (count > release.size - copied) throw BadUpdate("The update has the wrong size.")
         output.write(buffer, 0, count)
         digest.update(buffer, 0, count)
         copied += count
         onProgress(copied)
     }
-    if (copied != release.size) throw IOException("The update download is incomplete.")
+    if (copied != release.size) throw BadUpdate("The update download is incomplete.")
     val actual = digest.digest().joinToString("") { "%02x".format(it) }
     if (!actual.equals(release.sha256, ignoreCase = true)) {
-        throw IOException("The update failed SHA-256 verification.")
+        throw BadUpdate("The update arrived damaged.")
     }
 }
 
@@ -134,7 +138,7 @@ internal class UpdatesModel(private val app: Application) : AndroidViewModel(app
                     UpdateState(release = it, message = if (manual && it == null) "You're up to date." else null)
                 },
                 onFailure = {
-                    UpdateState(message = if (manual) "Update check failed. ${it.localizedMessage.orEmpty()}" else null,
+                    UpdateState(message = if (manual) "Couldn't check. Is Tailscale on?" else null,
                         failed = manual)
                 },
             )
@@ -183,7 +187,8 @@ internal class UpdatesModel(private val app: Application) : AndroidViewModel(app
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                finishInstall(error.localizedMessage ?: "Update failed.", failed = true)
+                Log.w("Updates", "download failed", error)
+                finishInstall((error as? BadUpdate)?.message ?: "The download stopped. Check the connection.", failed = true)
             } finally {
                 if (!committed && sessionId != null) {
                     attempt { installer.abandonSession(sessionId) }
@@ -193,7 +198,7 @@ internal class UpdatesModel(private val app: Application) : AndroidViewModel(app
     }
 
     fun installPermissionNeeded() {
-        state.update { it.copy(message = "Allow Home Hub to install unknown apps, then try again.", failed = true) }
+        state.update { it.copy(message = "Allow home hub to install apps, then try again.", failed = true) }
     }
 
     fun confirmationShown() {

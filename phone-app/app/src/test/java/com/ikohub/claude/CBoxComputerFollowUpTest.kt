@@ -175,12 +175,32 @@ class CBoxComputerFollowUpTest {
 
     // ---- 5. ordering + folder ----
 
+    /** 12-06 (the user): the order the chats were opened in, whatever they are doing or when they last spoke. */
     @Test
-    fun needsYouFirstThenMostRecent() {
-        val (phones, computers) = cboxSplitSessions(listOf(phone("s1", last = 1.0), phone("s2", last = 9.0),
-            phone("s3", CBoxState.Waiting, last = 0.5), pc("pc-a", last = 3.0), pc("pc-b", last = 7.0), pc("pc-c", CBoxState.Waiting, last = 2.0)))
+    fun chatsListInTheOrderTheyWereOpened() {
+        val (phones, computers) = cboxSplitSessions(listOf(phone("s1", last = 9.0).copy(created = 3.0),
+            phone("s2", CBoxState.Waiting, last = 1.0).copy(created = 2.0), phone("s3", CBoxState.Working).copy(created = 1.0),
+            pc("pc-a", CBoxState.Waiting).copy(created = 5.0), pc("pc-b").copy(created = 4.0)))
         assertEquals(listOf("s3", "s2", "s1"), phones.map { it.id })
-        assertEquals(listOf("pc-c", "pc-b", "pc-a"), computers.map { it.id })
+        assertEquals(listOf("pc-b", "pc-a"), computers.map { it.id })
+    }
+
+    /** 12-03: the open list holds its order; it must never hide or double a chat. */
+    @Test
+    fun theOpenListHoldsItsOrderButNeverHidesOrDoublesAChat() {
+        // Just opened: the sorted order as it is.
+        assertEquals(listOf("a", "b", "c"), cboxHeldOrder(null, listOf("a", "b", "c")))
+        // Same chats, new sort (c started asking): the shown order stays.
+        assertEquals(listOf("a", "b", "c"), cboxHeldOrder(listOf("a", "b", "c"), listOf("c", "a", "b")))
+        // b ended (swiped): it drops out in place, the others don't move.
+        assertEquals(listOf("a", "c"), cboxHeldOrder(listOf("a", "b", "c"), listOf("c", "a")))
+        // A new chat (or one Undo brought back) re-sorts the list.
+        assertEquals(listOf("c", "b", "a"), cboxHeldOrder(listOf("a", "c"), listOf("c", "b", "a")))
+        // Swapped in one frame (one left, another came): still exactly the chats there are.
+        assertEquals(listOf("d", "a"), cboxHeldOrder(listOf("a", "b"), listOf("d", "a")))
+        // Everything gone, and a doubled held list: no ghosts, no doubles.
+        assertEquals(emptyList<String>(), cboxHeldOrder(listOf("a", "b"), emptyList()))
+        assertEquals(listOf("a", "b"), cboxHeldOrder(listOf("a", "a", "b"), listOf("b", "a")))
     }
 
     @Test

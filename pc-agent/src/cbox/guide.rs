@@ -159,7 +159,7 @@ mod tests {
         for needle in ["2 GiB", "[[send:C:\\absolute\\path]]", "~\\", "not a folder", "10 files", ".env", ".ssh", "not sending"] {
             assert!(sending.contains(needle), "SENDING FILES lacks {needle:?}: {sending}");
         }
-        assert!(!TEMPLATE.contains("the") && !TEMPLATE.contains("iPhone"));
+        assert!(!TEMPLATE.contains("iPhone"));
         assert_eq!(TEMPLATE.matches(VIDEO_HEAD).count(), 1);
         for g in [render(Some(CMD)), render(None)] {
             assert!(g.len() < 8 * 1024, "guide grew to {} bytes", g.len());

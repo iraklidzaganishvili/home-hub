@@ -156,7 +156,14 @@ fn golden() {
             None
         };
         let mut reader = read_all(name, tmp.path(), files);
-        let got = summary(&mut reader);
+        let mut got = summary(&mut reader);
+        // The goldens are the Python reference's C2Message fields; the blocks wire (plan 3.1, not
+        // in the reference) is checked by its own tests.
+        for msg in got["messages"].as_array_mut().unwrap() {
+            let obj = msg.as_object_mut().unwrap();
+            obj.remove("blocks");
+            obj.remove("worked_secs");
+        }
         for msg in got["messages"].as_array().unwrap() {
             let keys: Vec<&str> = msg.as_object().unwrap().keys().map(String::as_str).collect();
             let mut want = C2_KEYS.to_vec();
@@ -283,7 +290,10 @@ fn poll_returns_only_changed() {
     assert_eq!(changed.len(), 1);
     assert!(changed[0].seq == 2 && changed[0].status == "done");
     entries_raw(&path, &lines[cut + 1..].concat());
-    assert_eq!(reader.poll().iter().map(|m| m.seq).collect::<Vec<_>>(), [3, 4]);
+    // 2 again: the turn_duration right after the stop hook gives it `worked_secs` (plan 3.5).
+    let changed = reader.poll();
+    assert_eq!(changed.iter().map(|m| m.seq).collect::<Vec<_>>(), [2, 3, 4]);
+    assert_eq!(changed[0].worked_secs, Some(36));
 }
 
 fn entries_raw(path: &Path, s: &str) {
@@ -370,6 +380,34 @@ fn non_messages_are_skipped() {
     assert_eq!(msgs[1].activity, ["📖 reading y.py"]);
     assert_eq!(msgs[1].status, "done");
     assert!(!serde_json::to_string(&msgs).unwrap().contains("secret thoughts"));
+}
+
+#[test]
+fn synthetic_no_response_is_not_shown() {
+    // A background-task notification turn that Claude ends with no text: Claude Code writes a
+    // `<synthetic>` "No response requested." It must not land at the bottom of the last reply.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("t.jsonl");
+    entries(&path, &[
+        user("u1", json!("go")),
+        assistant("a1", text("Started the tests."), json!("end_turn")),
+        json!({"type": "system", "subtype": "turn_duration", "uuid": "sy1", "durationMs": 1000}),
+        user("t1", json!("<task-notification>\n<status>completed</status>\n</task-notification>")),
+        with(assistant("a2", text("No response requested."), json!("end_turn")), "message",
+             json!({"role": "assistant", "model": "<synthetic>", "content": text("No response requested."),
+                    "stop_reason": "end_turn"})),
+        json!({"type": "system", "subtype": "turn_duration", "uuid": "sy2", "durationMs": 10}),
+        // Empty turn right after a prompt: no empty reply bubble either.
+        user("u2", json!("ok")),
+        with(assistant("a3", text("No response requested."), json!("end_turn")), "message",
+             json!({"role": "assistant", "model": "<synthetic>", "content": text("No response requested.")})),
+    ]);
+    let msgs = TranscriptReader::new(&path, "c", None, None).poll();
+    assert_eq!(
+        msgs.iter().map(|m| (m.role.as_str(), m.text.as_str())).collect::<Vec<_>>(),
+        [("user", "go"), ("assistant", "Started the tests."), ("user", "ok")]
+    );
+    assert_eq!(msgs[1].status, "done");
 }
 
 #[test]
@@ -545,7 +583,7 @@ fn tool_activity_wording() {
         ("Task", json!({"description": "x"}), "🤖 agent: x".into()),
         ("ToolSearch", json!({}), "🧰 loading tools".into()),
         ("mcp__context__read_doc", json!({"path": "user/projects/a.md"}), "📚 reading doc projects/a.md".into()),
-        ("mcp__context__grep_docs", json!({"pattern": "x"}), "📚 library".into()),
+        ("mcp__context__grep_docs", json!({"pattern": "x"}), "📚 searching docs x".into()),
         ("mcp__github__get_me", json!({}), "🔌 github: get_me".into()),
         ("mcp__x", json!({}), "🔌 mcp__x".into()),
         ("Monitor", json!({}), "⚙️ Monitor".into()),
